@@ -136,6 +136,8 @@ def main(argv=None) -> None:
                          "(vault:NOME) e sai")
     ap.add_argument("--no-tls", action="store_true", help="conecta sem TLS (servidor iniciado com --no-tls)")
     ap.add_argument("--pin", help="fingerprint SHA-256 esperada do certificado do servidor")
+    ap.add_argument("--require-pin", action="store_true",
+                    help="nunca aceita um servidor sem pin publicado (sem --pin e sem fixação anterior)")
     ap.add_argument("--reset-pin", action="store_true", help="esquece o certificado fixado deste servidor")
     ap.add_argument("--reg-token", help="token de registro, se o servidor exigir")
     ap.add_argument("--p2p-port", type=int, default=0, help="porta TCP fixa para transferências P2P (padrão: aleatória)")
@@ -348,8 +350,8 @@ def main(argv=None) -> None:
 
     def factory(on_event):
         return ChatClient(host, port, identity, store, on_event, tls=not args.no_tls, pin=args.pin,
-                          reg_token=args.reg_token, p2p_port=args.p2p_port, p2p_host=args.p2p_host,
-                          download_dir=args.downloads, guest=anon)
+                          require_pin=args.require_pin, reg_token=args.reg_token, p2p_port=args.p2p_port,
+                          p2p_host=args.p2p_host, download_dir=args.downloads, guest=anon)
 
     fatal = ChatApp(factory, autojoin=args.join).run()
     if fatal:

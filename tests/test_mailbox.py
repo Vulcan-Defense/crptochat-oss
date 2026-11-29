@@ -1,6 +1,7 @@
 """Messages for someone offline: prekeys, the mailbox and what the server sees."""
 
 import json
+import re
 import time
 
 import pytest
@@ -70,7 +71,11 @@ def test_messages_wait_for_someone_offline(home):
                 assert bytes(row[1])[0] == (crypto.MAIL_PQ if crypto.HAS_MLKEM else crypto.MAIL_V1)
                 assert b"alice" not in bytes(row[1]) and "sumiu".encode() not in bytes(row[1])
             columns = [c[1] for c in h.server.db.execute("PRAGMA table_info(mailbox)")]
-            assert columns == ["id", "to_lower", "ts", "expires", "body"]
+            assert columns == ["id", "to_lower", "ts", "expires", "body", "sender"]
+            # the sender is only an HMAC tag: no nick or identity key in the database
+            tags = [r[0] for r in h.server.db.execute("SELECT sender FROM mailbox")]
+            assert tags and all(re.fullmatch(r"[0-9a-f]{64}", t) for t in tags)
+            assert "alice" not in json.dumps(tags)
 
             bob2 = await back(h, "bob")
             await until(lambda: len(messages(bob2, "@alice")) == 3)
@@ -113,10 +118,21 @@ def test_replayed_or_forged_mail_is_refused(home):
                 h.server.db.execute("INSERT INTO mailbox (to_lower, ts, expires, body) VALUES ('bob',?,?,?)",
                                     (now, now + 3600, blob))
             h.server.db.commit()
+            # a failed decrypt is NOT acknowledged: the envelope stays for retry
             bob3 = await back(h, "bob")
-            await until(lambda: not bob3.mail.busy and mail_rows(h, "bob") == [])
+            await until(lambda: not bob3.mail.busy)
+            # the exact replay is recognised (acked); only the tampered copy waits
+            assert len(mail_rows(h, "bob")) == 1
             assert messages(bob3, "@alice") == []
             assert any(k == "system" and "não pôde ser aberta" in d["text"] for k, d in bob3.events)
+            await leave(h, bob3)
+            bob4 = await back(h, "bob")                    # second try, still kept
+            await until(lambda: not bob4.mail.busy)
+            assert len(mail_rows(h, "bob")) == 1
+            await leave(h, bob4)
+            bob5 = await back(h, "bob")                    # third try: poison envelope dropped
+            await until(lambda: not bob5.mail.busy and mail_rows(h, "bob") == [])
+            assert messages(bob5, "@alice") == []
     run(main())
 
 

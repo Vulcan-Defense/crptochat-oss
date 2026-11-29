@@ -114,7 +114,8 @@ CREATE TABLE IF NOT EXISTS mailbox (
     to_lower TEXT NOT NULL,
     ts       INTEGER NOT NULL,
     expires  INTEGER NOT NULL,
-    body     BLOB NOT NULL
+    body     BLOB NOT NULL,
+    sender   TEXT NOT NULL DEFAULT ''   -- HMAC tag: per-sender quota survives a restart
 );
 CREATE INDEX IF NOT EXISTS mailbox_to ON mailbox (to_lower, id);
 CREATE TABLE IF NOT EXISTS announcements (
@@ -142,6 +143,7 @@ MIGRATIONS = [
     "ALTER TABLE history ADD COLUMN reenc INTEGER NOT NULL DEFAULT 0",     # re-encrypted by the owner on /chanpass
     "ALTER TABLE prekeys ADD COLUMN kem BLOB",        # ML-KEM-768 prekey (post-quantum), signed
     "ALTER TABLE prekeys ADD COLUMN kem_sig BLOB",
+    "ALTER TABLE mailbox ADD COLUMN sender TEXT NOT NULL DEFAULT ''",
 ]
 
 # Optional features this server speaks, announced in the welcome frame so
@@ -157,6 +159,7 @@ HISTORY_BODY = 12 * 1024        # base64 chars of one history copy (text only)
 FILE_CHUNK_B64 = 96 * 1024      # a 64 KiB encrypted chunk, base64, with room to spare
 FILE_WINDOW = 16                # chunks a sender may have in flight before an ack
 FILE_PENDING_TTL = 900          # an offer not accepted within this time is dropped
+FILE_ACTIVE_TTL = 900           # an accepted transfer with no progress for this long is dropped
 
 AUTH_TIMEOUT = 30
 IDLE_TIMEOUT = 180
@@ -325,9 +328,14 @@ class Server:
         self.sessions: dict[str, Session] = {}
         self.members: dict[str, dict[str, Session]] = {}
         # Mailbox quotas per sender. The database never says who left a message:
-        # only RAM holds an HMAC of the sender, under a key made at startup.
-        self._mail_salt = os.urandom(32)
-        self.mail_from: dict[tuple[str, str], list[int]] = {}
+        # it stores only an HMAC tag, under a salt persisted in meta so that the
+        # quota also applies after a restart.
+        row = self.db.execute("SELECT value FROM meta WHERE key='mail_salt'").fetchone()
+        if not row:
+            row = (os.urandom(32),)
+            self.db.execute("INSERT INTO meta VALUES ('mail_salt', ?)", row)
+            self.db.commit()
+        self._mail_salt = bytes(row[0])
         self._policies: dict[str, dict] = {}
         # Channel bans of anonymous users: they have no account to ban, so the
         # address is kept (in RAM only, never shown) until the server restarts.
@@ -526,6 +534,7 @@ class Server:
         if tr["accepted"]:
             raise Refuse("state", "transferência já aceita")
         tr["accepted"] = True
+        tr["at"] = time.monotonic()
         tr["from"].send({"t": "file_go", "tid": msg["tid"], "nick": sess.nick})
         return {}
 
@@ -552,6 +561,7 @@ class Server:
             self._end_transfer(tid, "quem recebe não está lendo os dados")
             raise Refuse("slow", "quem recebe não está lendo os dados")
         tr["next"] += 1
+        tr["at"] = time.monotonic()
         self.counters["file_bytes"] += len(data) * 3 // 4
         last = bool(msg.get("last"))
         tr["to"].send({"t": "file_chunk", "tid": tid, "i": index, "last": last, "d": data})
@@ -564,6 +574,7 @@ class Server:
         if not isinstance(index, int) or isinstance(index, bool) or not tr["acked"] < index < tr["next"]:
             return
         tr["acked"] = index
+        tr["at"] = time.monotonic()
         tr["from"].send({"t": "file_ack", "tid": tid, "i": index, "ok": bool(msg.get("ok"))})
         if msg.get("ok") and tr.get("done"):
             self.transfers.pop(tid, None)
@@ -1317,8 +1328,18 @@ class Server:
                 self.purge_mail()
                 self.purge_announcements()
                 self.purge_registrations()
+                self.purge_transfers()
             except sqlite3.Error:
                 pass
+
+    def purge_transfers(self) -> int:
+        """Drop stale offers and accepted transfers that stopped progressing."""
+        now = time.monotonic()
+        stale = [tid for tid, tr in list(self.transfers.items())
+                 if now - tr["at"] > (FILE_PENDING_TTL if not tr["accepted"] else FILE_ACTIVE_TTL)]
+        for tid in stale:
+            self._end_transfer(tid, "transferência expirou por inatividade")
+        return len(stale)
 
     def purge_mail(self) -> int:
         cur = self.db.execute("DELETE FROM mailbox WHERE expires <= ?", (int(time.time()),))
@@ -1397,9 +1418,12 @@ class Server:
         # line of every sender that still has one. Copies the server cannot check (it
         # has no key) never crowd out anyone: a sender with few lines always gets them
         # in before one with many gets a second, third... slot
+        # Bound the scan: enough rounds for 64 senders to keep the round-robin
+        # fair, but never the whole unbounded table.
+        window = min(max(limit, 1) * 64, 20_000)
         rows = self.db.execute("SELECT id, ts, expires, epoch, blob, sender, reenc FROM history "
-                               "WHERE chan=? AND expires > ? AND epoch=? ORDER BY id DESC",
-                               (chan, now, self.epoch(chan))).fetchall()
+                               "WHERE chan=? AND expires > ? AND epoch=? ORDER BY id DESC LIMIT ?",
+                               (chan, now, self.epoch(chan), window)).fetchall()
         by_sender: dict[str, list] = {}
         for row in rows:                         # anonymous identities share one queue
             by_sender.setdefault(self._history_group(row[5]), []).append(row)
@@ -1593,21 +1617,18 @@ class Server:
         if stored >= self.limits["mail_per_user"]:
             raise Refuse("mailbox_full", f"a caixa postal de {to} está cheia")
         tag = hmac.new(self._mail_salt, sess.key.encode(), hashlib.sha256).hexdigest()
-        mine = self.mail_from.get((tag, to.lower()), [])
-        if mine:
-            marks = ",".join("?" * len(mine))
-            mine = [r[0] for r in self.db.execute(f"SELECT id FROM mailbox WHERE id IN ({marks})", mine)]  # nosec B608
-        if len(mine) >= self.limits["mail_per_sender"]:
+        mine = self.db.execute("SELECT COUNT(*) FROM mailbox WHERE to_lower=? AND sender=?",
+                               (to.lower(), tag)).fetchone()[0]
+        if mine >= self.limits["mail_per_sender"]:
             raise Refuse("mailbox_full", f"você já deixou mensagens demais para {to}; espere ele ler")
         now = int(time.time())
         try:
             blob = b64d(body)
         except ProtocolError:
             raise Refuse("bad_request", "mensagem inválida")
-        cur = self.db.execute("INSERT INTO mailbox (to_lower, ts, expires, body) VALUES (?,?,?,?)",
-                              (to.lower(), now, now + int(days * 86400), blob))
+        self.db.execute("INSERT INTO mailbox (to_lower, ts, expires, body, sender) VALUES (?,?,?,?,?)",
+                        (to.lower(), now, now + int(days * 86400), blob, tag))
         self.db.commit()
-        self.mail_from[(tag, to.lower())] = mine + [cur.lastrowid]
         self.counters["mail_stored"] += 1
         return {"days": days}
 

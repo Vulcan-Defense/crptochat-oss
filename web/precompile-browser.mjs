@@ -43,15 +43,28 @@ crptoweb.boot.prepare()
 } catch (err) { window.__done = { error: String(err && err.message || err) }; }
 </script></body>`;
 
+// Never let a request path escape the directory it is meant to read. This is
+// a local build server, but "%2e%2e", backslashes and drive letters must not
+// turn a URL into a read outside VENDOR/HERE.
+const inside = (root, rel) => {
+  const abs = path.resolve(root, rel);
+  return abs.startsWith(root + path.sep) ? abs : null;
+};
+
 const server = http.createServer((req, res) => {
-  const name = new URL(req.url, "http://x").pathname;
+  let name;
+  try { name = decodeURIComponent(new URL(req.url, "http://x").pathname); }
+  catch { res.writeHead(400).end(); return; }
   let file = null;
   if (name === "/" || name === "/index.html") { res.writeHead(200, { "Content-Type": "text/html" }); res.end(page); return; }
   if (name === "/app.zip") file = APP_ZIP;
-  else if (name === "/precompile-core.mjs") file = path.join(HERE, "precompile-core.mjs");
-  else if (name === "/manifest.json") file = path.join(VENDOR, "manifest.json");
-  else if (name.startsWith("/vendor/")) file = path.join(VENDOR, name.slice(8));
-  else { res.writeHead(404).end(); return; }
+  else if (name === "/precompile-core.mjs") file = inside(HERE, "precompile-core.mjs");
+  else if (name === "/manifest.json") file = inside(VENDOR, "manifest.json");
+  else if (name.startsWith("/vendor/")) {
+    const rel = name.slice(8);
+    file = /^[A-Za-z0-9._/-]+$/.test(rel) ? inside(VENDOR, rel) : null;
+  }
+  if (!file) { res.writeHead(404).end(); return; }
   fs.readFile(file, (err, buf) => {
     if (err) { res.writeHead(404).end(); return; }
     res.writeHead(200, { "Content-Type": MIME[path.extname(file)] || "application/octet-stream", "Content-Length": buf.length });

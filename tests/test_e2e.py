@@ -282,6 +282,21 @@ def test_tls_pinning(home):
     run(main())
 
 
+def test_require_pin_refuses_an_unpinned_server(home):
+    async def main():
+        async with Harness(home, tls=True) as h:
+            carol = await h.client("carol", require_pin=True)
+            assert not carol.online
+            assert [d["code"] for k, d in carol.events if k == "fatal"] == ["pin"]
+            # with the published fingerprint the same strict client connects
+            alice = await h.client("alice")                 # TOFU pinned it for this server
+            pin = Store(f"127.0.0.1:{h.port}:alice").server_pin()
+            assert pin
+            dave = await h.client("dave", require_pin=True, pin=pin)
+            assert dave.online
+    run(main())
+
+
 def test_server_rejects_garbage(home):
     async def main():
         async with Harness(home) as h:

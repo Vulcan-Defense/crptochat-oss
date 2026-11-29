@@ -25,7 +25,8 @@ jobs:
       - name: Bandit
         run: |
           pip install -q "bandit[toml]>=1.8"
-          # config in pyproject.toml; every exception is marked "# nosec <id>" with a reason next to it
+          # config in pyproject.toml: B404/B110 are skipped there with a documented
+          # reason; the remaining exceptions are marked "# nosec <id>" in the code
           bandit -q -c pyproject.toml -r crptochat
       - name: Semgrep (regras python e secrets)
         run: |
