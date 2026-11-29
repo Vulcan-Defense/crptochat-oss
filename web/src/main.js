@@ -8,9 +8,17 @@ import { loadPyodide } from "./vendor/pyodide/pyodide.mjs";
 // never get past while Python is still starting. loadTerminal() fetches it in
 // launch(), together with the rest that the chat needs.
 let terminalModule = null;
-const loadTerminal = () => terminalModule ??= Promise.all([
-  import("./vendor/xterm/xterm.mjs"), import("./vendor/xterm/addon-fit.mjs"),
-]).then(([xterm, fit]) => ({ Terminal: xterm.Terminal, FitAddon: fit.FitAddon }));
+const loadTerminal = () => {
+  if (!terminalModule) {
+    // Do not cache a failed load: a transient network error must not make
+    // "entrar" permanently unusable until the whole page is reloaded.
+    terminalModule = Promise.all([
+      import("./vendor/xterm/xterm.mjs"), import("./vendor/xterm/addon-fit.mjs"),
+    ]).then(([xterm, fit]) => ({ Terminal: xterm.Terminal, FitAddon: fit.FitAddon }))
+      .catch((err) => { terminalModule = null; throw err; });
+  }
+  return terminalModule;
+};
 
 const $ = (id) => document.getElementById(id);
 const status = (text, err = false) => { $("status").textContent = text; $("status").classList.toggle("err", err); };
