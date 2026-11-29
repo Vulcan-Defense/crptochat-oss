@@ -128,6 +128,8 @@ MENU = [
         ("fp", "Minha fingerprint", ""),
         ("who", "Membros do canal e fingerprints", ""),
         ("verify", "Conferir a fingerprint de alguém", "marca como conferida ✓"),
+        ("devices", "Dispositivos registrados", "opcional; a chave do nick não muda"),
+        ("mfa", "Verificação em duas etapas", "TOTP opcional, sem mudar a identidade"),
         ("movekey", "Mover minha chave", "para um pendrive ou um cofre de senhas"),
         ("passwd", "Trocar a senha da minha chave", "a chave e o nick continuam os mesmos"),
     ]),
@@ -158,8 +160,13 @@ HELP = [
     ("/voicemask [on|off]", "disfarce de voz nos áudios (padrão: ligado)"),
     ("/reply [nick] texto", "responde à última mensagem (de nick)"),
     ("/react [nick] 👍", "reage à última mensagem (+1, ok, kkk, <3, fogo... viram emoji)"),
+    ("/thread [texto]  /thread off", "abre uma conversa em thread na mensagem atual (id cifrado no corpo)"),
     ("/edit texto  /del", "corrige ou apaga a sua última mensagem nesta janela"),
     ("/receipts on|off", "confirmação de leitura nas conversas diretas (padrão: desligada)"),
+    ("/typing on|off", "avisa que você está digitando em DMs (padrão: desligado; nunca é guardado)"),
+    ("/dmlog on|off|show [nick] [N]", "histórico local cifrado de DMs (opt-in; nada vai ao servidor)"),
+    ("/devices [list|add ID|revoke ID|require on|off]", "dispositivos opcionais (a chave do nick e o TOFU não mudam)"),
+    ("/mfa [status|on|confirm CÓDIGO|off CÓDIGO]", "2FA opcional: TOTP no login, sem challenge e sem mudar a identidade"),
     ("/play [n]  /stop", "ouve o áudio n (ou o mais recente); /stop interrompe"),
     ("/send nick|#canal arquivo", "envia arquivo pelo servidor, cifrado de ponta a ponta"),
     ("/send nick arquivo --p2p", "envia direto (P2P): mais rápido na rede local, mas expõe seu IP"),
@@ -201,7 +208,7 @@ REACTIONS = {"+1": "👍", "-1": "👎", "ok": "👌", "kkk": "😂", "haha": "�
              "coração": "❤️", "fogo": "🔥", "triste": "😢", "uau": "😮", "olhos": "👀", "check": "✅"}
 
 COMMANDS = ["/help", "/menu", "/list", "/create", "/join", "/leave", "/msg", "/query", "/send", "/rec", "/voicemask", "/play", "/stop", "/accept",
-            "/reject", "/announce", "/reply", "/react", "/edit", "/del", "/receipts", "/away", "/back", "/friend", "/friends", "/theme", "/update", "/mode", "/chanpass", "/ttl", "/op", "/deop", "/voice", "/devoice",
+            "/reject", "/announce", "/reply", "/react", "/thread", "/edit", "/del", "/receipts", "/typing", "/dmlog", "/devices", "/mfa", "/away", "/back", "/friend", "/friends", "/theme", "/update", "/mode", "/chanpass", "/ttl", "/op", "/deop", "/voice", "/devoice",
             "/kick", "/ban", "/unban", "/bans", "/roles", "/policy", "/invite", "/owner", "/gkick", "/gban", "/gunban",
             "/who", "/whois", "/convite", "/verify", "/unverify", "/fp", "/passwd", "/search", "/notify", "/clear", "/quit"]
 
@@ -403,6 +410,8 @@ class ChatInput(TextArea):
             offset = self.cursor_position
             self.text = self.text.replace("\r\n", "\n").replace("\r", "\n")
             self.cursor_position = offset
+        if self.text.strip() and hasattr(self.app, "on_local_typing"):
+            self.app.on_local_typing()
 
     def action_newline(self) -> None:
         self.insert("\n")
@@ -638,25 +647,30 @@ def fold(text: str) -> str:
 
 
 class SearchScreen(ModalScreen):
-    """Type to filter every line still on screen (RAM only, nothing is asked of
-    the server); Enter jumps to the line in its window."""
+    """Type to filter local conversations; Enter jumps to the line in its
+    window. Results are paged, and the local DM index is decrypted here —
+    nothing is ever asked of the server."""
 
-    BINDINGS = [Binding("escape", "cancel", show=False), Binding("down", "results", show=False)]
-    LIMIT = 200
+    BINDINGS = [Binding("escape", "cancel", show=False), Binding("down", "results", show=False),
+                Binding("pagedown", "next_page", show=False), Binding("pageup", "prev_page", show=False)]
+    PAGE = 50
 
     def __init__(self, search, initial: str = ""):
         super().__init__()
         self.search, self.initial = search, initial
-        self.found: list = []
+        self.results: list = []
+        self.found: list = []      # current page (kept for compatibility)
+        self.page_start = 0        # not ``offset``: that is a Textual style property
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            yield Static(Text.assemble(("◢◤ ", MAGENTA), ("buscar nas conversas abertas", f"bold {CYAN}")),
+            yield Static(Text.assemble(("◢◤ ", MAGENTA), ("buscar nas conversas locais", f"bold {CYAN}")),
                          id="dlg-title")
             yield Input(placeholder="texto ou nick", id="query", value=self.initial)
             yield OptionList(id="options")
-            yield Static(Text("digite para filtrar · ↓ vai aos resultados · Enter abre · Esc fecha · "
-                              "só procura no que está na memória deste computador", style=DIM), id="dlg-hint")
+            yield Static(Text("digite para filtrar · ↓ resultados · PgUp/PgDn páginas · Enter abre · Esc fecha · "
+                              "só procura neste computador (inclui o histórico local cifrado)", style=DIM),
+                          id="dlg-hint")
 
     def on_mount(self) -> None:
         self.query_one("#dialog").border_title = "BUSCA LOCAL"
@@ -664,17 +678,31 @@ class SearchScreen(ModalScreen):
         self.refresh_results(self.initial)
 
     def refresh_results(self, query: str) -> None:
+        self.results = self.search(query) if query.strip() else []
+        self.page_start = 0
+        self._show_page()
+
+    def _show_page(self) -> None:
         options = self.query_one("#options", OptionList)
         options.clear_options()
-        found = self.search(query) if query.strip() else []
-        self.found = found[: self.LIMIT]
+        self.found = self.results[self.page_start:self.page_start + self.PAGE]
         options.add_options([
             Option(Text.assemble((f"{buffer[:16]:<17}", f"bold {PINK}"), (line.plain.strip()[:120], TEXT)), id=str(i))
             for i, (buffer, line) in enumerate(self.found)])
-        if query.strip():
-            more = " (os mais recentes)" if len(found) > self.LIMIT else ""
-            self.query_one("#dlg-hint", Static).update(Text(
-                f"{len(found)} resultado(s){more} · ↓ resultados · Enter abre · Esc fecha", style=DIM))
+        pages = max(1, (len(self.results) + self.PAGE - 1) // self.PAGE)
+        self.query_one("#dlg-hint", Static).update(Text(
+            f"{len(self.results)} resultado(s) · página {self.page_start // self.PAGE + 1}/{pages} · "
+            "PgUp/PgDn · ↓ resultados · Enter abre · Esc fecha", style=DIM))
+
+    def action_next_page(self) -> None:
+        if self.page_start + self.PAGE < len(self.results):
+            self.page_start += self.PAGE
+            self._show_page()
+
+    def action_prev_page(self) -> None:
+        if self.page_start:
+            self.page_start = max(0, self.page_start - self.PAGE)
+            self._show_page()
 
     def on_input_changed(self, event: Input.Changed) -> None:
         event.stop()
@@ -795,6 +823,9 @@ class ChatApp(App):
                                  preview=prefs.get("notify_preview") is True)
         self.term_focused = True        # terminals that report focus update this
         self.mark = None                # line highlighted by /search
+        self.typing_local = prefs.get("typing") is True
+        self._typing: dict[str, tuple[float, object]] = {}  # live indicators, never stored
+        self.threads: dict[str, str | None] = {}             # active thread root per buffer
 
     # ---------------------------------------------------------------- layout
 
@@ -902,7 +933,14 @@ class ChatApp(App):
     def refill(self) -> None:
         self.log_w.clear()
         target = None
-        for line in self.buffers[self.current].lines:
+        buf = self.buffers[self.current]
+        root = self.threads.get(self.current)
+        entries = {id(entry["line"]): entry for entry in buf.msgs.values()}
+        for line in buf.lines:
+            if root:
+                entry = entries.get(id(line))
+                if not entry or (entry.get("mid") != root and entry.get("thread") != root):
+                    continue
             if line is self.mark:
                 target = len(self.log_w.lines)
                 line = Text.assemble(("▶ ", f"bold {YELLOW}"), line)
@@ -994,19 +1032,21 @@ class ChatApp(App):
         self.render_members()
         buf = self.buffers[self.current]
         center = self.query_one("#center")
+        thread = " 🧵 thread" if self.threads.get(self.current) else ""
+        typing = (" · digitando…" if self._typing.get(self.current, (0, None))[0] > time.monotonic() else "")
         if buf.kind == "chan":
             ch = self.client.channels.get(buf.name)
             lock = "privado ⊗" if ch and ch.private else "aberto"
             ttl = self.client.ttl_for(buf.name)
             days = self.history_days(buf.name)
             center.border_title = (f"◢ {buf.name} · {lock}" + (f" · ⏱ mensagens somem em {format_duration(ttl)}" if ttl else "")
-                                   + (f" · 📜 HISTÓRICO LIGADO ({days} d)" if days else ""))
+                                   + (f" · 📜 HISTÓRICO LIGADO ({days} d)" if days else "") + thread)
             center.border_subtitle = ("cifrado ponta a ponta · o servidor guarda o histórico CIFRADO com a senha do canal"
                                       if days else "cifrado ponta a ponta · sem histórico no servidor")
         elif buf.kind == "dm":
             ttl = self.client.ttl_for(buf.name)
             center.border_title = f"◢ {buf.name} · conversa direta" + (
-                f" · ⏱ mensagens somem em {format_duration(ttl)}" if ttl else "")
+                f" · ⏱ mensagens somem em {format_duration(ttl)}" if ttl else "") + thread + typing
             center.border_subtitle = "cifrado ponta a ponta · sem histórico no servidor"
         else:
             center.border_title = "◢ console"
@@ -1046,6 +1086,8 @@ class ChatApp(App):
             badges.append("★ ADMIN  " if self.client.role == "admin" else "☆ MOD  ", style=f"bold {ORANGE}")
         if self.client.away:
             badges.append("AUSENTE  ", style=f"bold {YELLOW}")
+        if self._typing.get(self.current, (0, None))[0] > time.monotonic():
+            badges.append("DIGITANDO…  ", style=f"bold {GREEN}")
         if self.update_info:
             badges.append(f"↑ {self.update_info['version']} DISPONÍVEL (/update)  ", style=f"bold {GREEN}")
         secure = self.client.tls or getattr(self.client, "external_tls", False)
@@ -1071,6 +1113,8 @@ class ChatApp(App):
             right.append("★ " if self.client.role == "admin" else "☆ ", style=f"bold {ORANGE}")
         if self.client.away:
             right.append("AUS ", style=f"bold {YELLOW}")
+        if self._typing.get(self.current, (0, None))[0] > time.monotonic():
+            right.append("… ", style=f"bold {GREEN}")
         if self.update_info:
             right.append("↑ ", style=f"bold {GREEN}")
         secure = self.client.tls or getattr(self.client, "external_tls", False)
@@ -1337,6 +1381,10 @@ class ChatApp(App):
         if reply and not entry.get("deleted"):
             quote = " ".join(clean(reply["q"]).split())[:40]      # one line, even from a multi-line message
             line.append(f"↪ {reply['n']}: «{quote}» ", style=DIM)
+        if entry.get("thread"):
+            line.append(" 🧵", style=PINK)
+        if entry.get("restored"):
+            line.append(" [restaurada]", style=DIM)
         if entry.get("deleted"):
             line.append("🗑 mensagem apagada", style=f"italic {DIM}")
         else:
@@ -1373,11 +1421,12 @@ class ChatApp(App):
                 self.refill()
 
     def chat_line(self, name: str, nick: str, text: str, mine: bool, ttl: int = 0,
-                  mid: str | None = None, reply: dict | None = None) -> None:
+                  mid: str | None = None, reply: dict | None = None, thread: str | None = None,
+                  restored: bool = False) -> None:
         text = clean_multiline(text)
         mention = not mine and self.client.nick.lower() in text.lower()
         entry = {"nick": nick, "mine": mine, "text": text, "stamp": self.stamp()[0], "mention": mention,
-                 "reply": reply, "ttl": ttl}
+                 "reply": reply, "ttl": ttl, "mid": mid, "thread": thread, "restored": restored}
         line = self.render_msg(entry)
         entry["line"] = line
         alert = mention or (name.startswith("@") and not mine)
@@ -1387,7 +1436,7 @@ class ChatApp(App):
         if mid:
             buf = self.buffers[name]
             buf.remember(mid, entry)
-            if name.startswith("@") and not mine:
+            if name.startswith("@") and not mine and not restored:
                 if name == self.current and self.term_focused:
                     self.client.send_read(name[1:], [mid])
                 else:
@@ -1580,12 +1629,16 @@ class ChatApp(App):
         self.refresh_all()
 
     def ev_message(self, buffer: str, nick: str, text: str, mine: bool, ttl: int = 0, sent: int = 0,
-                   mid: str | None = None, reply: dict | None = None) -> None:
+                   mid: str | None = None, reply: dict | None = None, thread: str | None = None,
+                   restored: bool = False) -> None:
         if sent:
             # left in the mailbox while we were offline: say when it was written
             when = time.strftime("%d/%m %H:%M", time.localtime(sent))
             text = f"[offline · escrita {when}] {text}"
-        self.chat_line(buffer, nick, text, mine, ttl=ttl, mid=mid, reply=reply)
+        self.chat_line(buffer, nick, text, mine, ttl=ttl, mid=mid, reply=reply, thread=thread,
+                       restored=restored)
+        if thread and self.threads.get(buffer):
+            self.refill()
 
     def _target(self, buffer: str, mid: str, nick: str) -> dict | None:
         buf = self.buffers.get(buffer)
@@ -1620,6 +1673,25 @@ class ChatApp(App):
             if entry and entry["mine"] and not entry.get("read"):
                 entry["read"] = True
                 self.update_msg(buffer, entry)
+
+    def ev_typing(self, buffer: str, nick: str, active: bool) -> None:
+        """Live indicator only: no line is added and nothing is persisted."""
+        if active:
+            self._typing[buffer] = (time.monotonic() + 6, nick)
+
+            def clear() -> None:
+                if self._typing.get(buffer, (0, ""))[1] == nick:
+                    self._typing.pop(buffer, None)
+                    self.refresh_all()
+            self.set_timer(6.1, clear)
+        else:
+            self._typing.pop(buffer, None)
+        self.refresh_all()
+
+    def on_local_typing(self) -> None:
+        if not self.typing_local or self.current.startswith("@") is False:
+            return
+        self.client.notify_typing(self.current[1:])
 
     def flush_reads(self, name: str) -> None:
         buf = self.buffers.get(name)
@@ -1682,6 +1754,186 @@ class ChatApp(App):
         save_prefs(prefs)
         self.note("confirmação de leitura " + ("ligada: quem também ligou vê ✓✓ quando você lê, e você vê a dele"
                                                if self.client.receipts else "desligada"), "ok")
+
+    def cmd_typing(self, rest: str):
+        choice = rest.strip().lower()
+        if choice not in ("on", "off", "ligar", "desligar"):
+            self.note("indicador de digitação: " + ("LIGADO" if self.typing_local else "desligado")
+                      + " · /typing on|off · aviso cifrado, só enquanto você está online e digitando")
+            return
+        prefs = load_prefs()
+        prefs["typing"] = self.typing_local = choice in ("on", "ligar")
+        save_prefs(prefs)
+        if not self.typing_local and self.current.startswith("@"):
+            self.client.notify_typing(self.current[1:], False)
+        self.note("indicador de digitação " + ("ligado: quem usa cliente compatível vê 'digitando…' em DMs, "
+                                               "sem guardar nada" if self.typing_local else "desligado"), "ok")
+
+    def cmd_dmlog(self, rest: str):
+        """Opt-in history: sealed locally with our identity key, never relayed."""
+        words = rest.split()
+        choice = words[0].lower() if words else ""
+        if choice not in ("on", "off", "ligar", "desligar", "show", "ver"):
+            enabled = self.client.store.dm_log(self.current[1:]) if self.current.startswith("@") else False
+            self.note("histórico local de DMs: " + ("LIGADO" if enabled else "desligado") +
+                      " · /dmlog on|off [nick] · /dmlog show [nick] [N] · nada é enviado ao servidor")
+            return
+        nick = words[1] if len(words) > 1 and not words[1].isdigit() else (
+            self.current[1:] if self.current.startswith("@") else "")
+        if not nick:
+            raise ChatError("uso: /dmlog on|off|show [nick] [N] (ou abra uma conversa com /query nick)")
+        if not valid_nick(nick):
+            raise ChatError("nickname inválido")
+        if choice in ("on", "off", "ligar", "desligar"):
+            on = choice in ("on", "ligar")
+            self.client.store.set_dm_log(nick, on)
+            self.note(f"histórico de DMs com {nick} " +
+                      ("ligado: as mensagens ficam cifradas neste computador; mensagens com TTL somem no prazo"
+                       if on else "desligado: nada mais será guardado (o que já existe permanece cifrado)"), "ok")
+            return
+        limit = 50
+        for word in words[1:]:
+            if word.isdigit():
+                limit = min(200, max(1, int(word)))
+        records = self.client.dm_history(nick if len(words) > 1 and not words[1].isdigit() else None, limit)
+        if not records:
+            self.note("nenhuma mensagem guardada localmente para mostrar", "info")
+            return
+        opened = []
+        for record in records:
+            conv = record.get("conv") or nick
+            name = "@" + conv
+            self.buffer(name)
+            mid = record.get("mid")
+            if mid and mid in self.buffers[name].msgs:
+                continue
+            self.ev_message(name, record.get("nick") or conv, record.get("text") or "",
+                            bool(record.get("mine")), ttl=int(record.get("ttl") or 0), mid=mid,
+                            thread=record.get("thread") or None, restored=True)
+            opened.append(name)
+        if opened:
+            self.switch(opened[-1])
+        self.note(f"{len(records)} mensagem(ns) restaurada(s) do histórico local cifrado; "
+                  "o servidor não foi consultado", "ok")
+
+    async def cmd_devices(self, rest: str):
+        """Optional registered devices: same identity key, peers' TOFU unchanged."""
+        words = rest.split()
+        action = (words[0] if words else "list").lower()
+        if action in ("list", "ls", ""):
+            devices, required = await self.client.devices()
+            if not devices:
+                self.note("nenhum dispositivo registrado · /devices add ID [rótulo]", "info")
+            for dev in devices:
+                seen = (time.strftime("%d/%m %H:%M", time.localtime(dev["last_seen"]))
+                        if dev["last_seen"] else "nunca")
+                state = " (revogado)" if dev["revoked"] else ""
+                self.note(f"{dev['id']}  {dev['label'] or 'sem rótulo'}  visto {seen}  "
+                          f"fp={dev['fp']}{state}")
+            self.note("exigência de dispositivo: " + ("LIGADA" if required else "desligada") +
+                      " · /devices require on|off", "ok" if required else "info")
+            return
+        if action in ("add", "registrar"):
+            ident = words[1] if len(words) > 1 else await self.ask_text(
+                "registrar dispositivo", "id do dispositivo (3-32 letras, números, _ ou -)")
+            if not ident:
+                return
+            label = (" ".join(words[2:]) if len(words) > 2 else await self.ask_text(
+                "rótulo do dispositivo", "ex.: notebook de casa (opcional)"))
+            reply = await self.client.device_add(ident, label or "")
+            prefs = load_prefs()
+            prefs.setdefault("devices", {})[self.client.nick.lower()] = reply["device"]
+            save_prefs(prefs)
+            self.note(f"dispositivo '{reply['device']}' registrado; use --device {reply['device']} no login "
+                      "(a chave do nick não mudou; o id fica lembrado nesta máquina)", "ok")
+            return
+        if action in ("revoke", "revogar", "del"):
+            ident = words[1] if len(words) > 1 else await self.ask_text("revogar dispositivo", "id do dispositivo")
+            if not ident:
+                return
+            reply = await self.client.device_revoke(ident)
+            self.note(f"dispositivo '{reply['device']}' revogado; só volta a entrar quem usar outra chave "
+                      "(a fingerprint do nick é a mesma)", "ok")
+            return
+        if action in ("require", "exigir"):
+            if len(words) < 2 or words[1].lower() not in ("on", "off", "ligar", "desligar"):
+                raise ChatError("uso: /devices require on|off")
+            on = words[1].lower() in ("on", "ligar")
+            required = await self.client.device_require(on)
+            self.note("exigência de dispositivo " +
+                      ("ligada: futuros logins precisam informar --device" if required else
+                       "desligada: a chave do nick continua bastando"), "ok")
+            return
+        raise ChatError("uso: /devices [list|add ID [rótulo]|revoke ID|require on|off]")
+
+    async def cmd_mfa(self, rest: str):
+        """Optional TOTP. The code travels in the initial auth frame, not a challenge."""
+        words = rest.split()
+        action = (words[0] if words else "status").lower()
+        if action in ("status", ""):
+            status = await self.client.mfa_status()
+            state = "LIGADA" if status["mfa"] else "desligada"
+            extra = f" · {status['recovery_left']} código(s) de recuperação" if status["mfa"] else ""
+            self.note("2FA: " + state + extra + " · /mfa on|confirm CÓDIGO|off CÓDIGO",
+                      "ok" if status["mfa"] else "info")
+            return
+        if action in ("on", "enroll", "ativar"):
+            result = await self.client.mfa_enroll()
+            self.note("2FA: configure o aplicativo com esta URI (ou copie o segredo abaixo):", "ok")
+            self.note(result["uri"] or result["secret"])
+            self.note("segredo: " + (result["secret"] or "(já está na URI)"))
+            if result["recovery"]:
+                self.note("códigos de recuperação (cada um serve uma vez):")
+                self.note(" ".join(result["recovery"]))
+            self.note("confirme com /mfa confirm CÓDIGO em até 5 minutos")
+            return
+        if action in ("confirm", "confirmar"):
+            code = (words[1] if len(words) > 1 else
+                    await self.ask_text("confirmar 2FA", "código de 6 dígitos do aplicativo"))
+            if not code:
+                return
+            await self.client.mfa_confirm(code)
+            self.note("2FA ligada: o código será pedido no próximo login", "ok")
+            return
+        if action in ("off", "disable", "desativar"):
+            code = (words[1] if len(words) > 1 else
+                    await self.ask_text("desativar 2FA", "código de 6 dígitos ou de recuperação"))
+            if not code:
+                return
+            await self.client.mfa_disable(code)
+            self.note("2FA desligada", "ok")
+            return
+        raise ChatError("uso: /mfa [status|on|confirm CÓDIGO|off CÓDIGO]")
+
+    async def cmd_thread(self, rest: str):
+        """With text, replies to the chosen message inside its thread. Without
+        text, opens/closes the thread view; 'off' leaves it."""
+        if rest.strip().lower() in ("off", "sair", "fechar"):
+            self.threads[self.current] = None
+            self.refresh_all(refill=True)
+            self.note("thread fechada: mensagens normais voltaram", "ok")
+            return
+        buf = self.buffers[self.current]
+        if buf.kind == "sys":
+            raise ChatError("use /thread num canal ou numa conversa direta")
+        words = rest.split(maxsplit=1)
+        found = buf.last(False, words[0].lstrip("@")) if words else None
+        if found:
+            target_mid, entry = found
+            text = words[1] if len(words) > 1 else ""
+        else:
+            target_mid, entry = buf.last(True) or buf.last(False)
+            text = rest.strip()
+        if not entry:
+            raise ChatError("não há mensagem nesta janela para abrir uma thread")
+        root = entry.get("thread") or target_mid
+        self.threads[self.current] = root
+        self.refresh_all(refill=True)
+        if not text:
+            self.note(f"thread aberta em {entry['nick']}: as próximas mensagens ficam nela · /thread off sai", "ok")
+            return
+        await self.client.annotate(self.current, "thread", {"id": root, "n": entry["nick"], "text": entry["text"]},
+                                   text)
 
     def ev_audio(self, buffer: str, nick: str, data: bytes, seconds: float, mine: bool, ttl: int = 0) -> None:
         if not sniff(data):
@@ -1763,6 +2015,8 @@ class ChatApp(App):
     def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
         line = event.value.strip()
         event.input.value = ""
+        if self.current.startswith("@") and self.typing_local:
+            self.client.notify_typing(self.current[1:], False)
         if line.startswith("/") and not line.startswith("//"):
             line = " ".join(line.split("\n"))        # a command is one line
         if not line:
@@ -1791,11 +2045,12 @@ class ChatApp(App):
         if line.startswith("//"):
             line = line[1:]
         buf = self.buffers[self.current]
+        extra = {"th": self.threads[self.current]} if self.threads.get(self.current) else None
         try:
             if buf.kind == "chan":
-                self.client.send_message(buf.name, line)
+                self.client.send_message(buf.name, line, extra=extra)
             elif buf.kind == "dm":
-                self.run_cmd(self.client.send_dm(buf.name[1:], line))
+                self.run_cmd(self.client.send_dm(buf.name[1:], line, extra=extra))
             else:
                 self.note("isto é o console: pressione Esc para abrir o menu ou entre em um canal com /join #lobby", "warn")
         except ChatError as exc:
@@ -2083,6 +2338,12 @@ class ChatApp(App):
         nick = await self.pick_nick("conferir a chave de quem?")
         if nick:
             await self.cmd_verify(nick)
+
+    async def menu_devices(self) -> None:
+        self.execute("/devices")
+
+    async def menu_mfa(self) -> None:
+        self.execute("/mfa")
 
     @staticmethod
     def _mounts() -> list[str]:
@@ -2467,6 +2728,40 @@ class ChatApp(App):
         return [(name, line) for name in names for line in reversed(self.buffers[name].lines)
                 if needle in fold(line.plain)]
 
+    def _dm_index(self) -> list:
+        """Decrypt the local DM index once per search session."""
+        return [("@" + r["conv"], r) for r in self.client.dm_history(limit=200) if r.get("conv")]
+
+    def search_all(self, query: str) -> list:
+        """RAM lines plus restored entries from the encrypted local DM index.
+
+        Restored lines are added to their windows on demand so that Enter can
+        jump to them. No query, nick or text is sent to the relay.
+        """
+        found = self.search_lines(query)
+        needle = fold(query.strip())
+        if not needle:
+            return found
+        present = {(name, id(line)) for name, line in found}
+        for name, record in getattr(self, "_search_index", ()):
+            text = record.get("text") or ""
+            if needle not in fold(text) and needle not in fold(record.get("nick") or ""):
+                continue
+            if name not in self.buffers:
+                self.buffer(name)
+            buf = self.buffers[name]
+            mid = record.get("mid")
+            entry = buf.msgs.get(mid) if mid else None
+            if entry is None:
+                self.ev_message(name, record.get("nick") or name[1:], text, bool(record.get("mine")),
+                                ttl=int(record.get("ttl") or 0), mid=mid,
+                                thread=record.get("thread") or None, restored=True)
+                entry = buf.msgs.get(mid) if mid else None
+            if entry and (name, id(entry["line"])) not in present:
+                present.add((name, id(entry["line"])))
+                found.append((name, entry["line"]))
+        return found
+
     def jump_to(self, buffer: str, line) -> None:
         if buffer not in self.buffers:
             return
@@ -2478,7 +2773,8 @@ class ChatApp(App):
         self.mark = None                # highlighted until the window is redrawn
 
     async def search_flow(self, initial: str = "") -> None:
-        found = await self.ask(SearchScreen(self.search_lines, initial))
+        self._search_index = self._dm_index()
+        found = await self.ask(SearchScreen(self.search_all, initial))
         if found:
             self.jump_to(*found)
 

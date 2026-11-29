@@ -403,10 +403,71 @@ class Console:
         self.out(f"  {G}ok{R} recado {ident} fixado no #lobby de todos os clientes"
                  + (f" por {days} dias" if days else " até ser removido (announce del " + str(ident) + ")"))
 
+    def cmd_devices(self, args):
+        """devices NICK [revoke ID]           dispositivos registrados de um nick"""
+        if not args:
+            raise AdminError("uso: devices NICK [revoke ID]")
+        nick = args[0]
+        if len(args) > 1 and args[1].lower() in ("revoke", "revogar"):
+            ident = self._need(args[2:], "id do dispositivo")
+            reply = self.link.call("device_revoke", nick=nick, id=ident)
+            self.out(f"  {G}ok{R} dispositivo {C}{reply['id']}{R} de {C}{reply['nick']}{R} revogado")
+            return
+        reply = self.link.call("devices", nick=nick)
+        required = bool(reply.get("require_device"))
+        self.out(f"  {C}{nick}{R} · exigência de dispositivo: "
+                 f"{G if required else D}{'ligada' if required else 'desligada'}{R}")
+        if not reply["devices"]:
+            self.out(f"  {D}nenhum dispositivo registrado{R}")
+        for dev in reply["devices"]:
+            seen = (time.strftime("%d/%m %H:%M", time.localtime(dev["last_seen"]))
+                    if dev["last_seen"] else "nunca")
+            state = f"{M}REVOGADO{R} " if dev["revoked"] else ""
+            self.out(f"  {C}{dev['id']:<20}{R} {state}{seen:<18} {dev['label'] or D + 'sem rótulo' + R}")
+        self.out(f"  {D}a chave do nick é a mesma em todos os dispositivos; TOFU dos peers não muda{R}")
+
+    def cmd_mfa(self, args):
+        """mfa NICK [off]                     consultar/desativar a 2FA de um nick (sem segredos)"""
+        if not args:
+            raise AdminError("uso: mfa NICK [off]")
+        nick = args[0]
+        action = args[1].lower() if len(args) > 1 else "show"
+        reply = self.link.call("mfa", nick=nick, set=action)
+        state = f"{G}LIGADA{R}" if reply["mfa"] else "desligada"
+        self.out(f"  {C}{reply['nick']}{R} · 2FA {state} · "
+                 f"{reply['recovery_left']} código(s) de recuperação restante(s)")
+        if reply["changed"]:
+            self.out(f"  {G}ok{R} 2FA desativada; o usuário precisa ativar de novo no cliente")
+
+    def cmd_audit(self, args):
+        """audit [verify] [N]                   eventos de acesso/admin (nunca mensagens)"""
+        words = list(args)
+        verify = any(w.lower() in ("verify", "verificar") for w in words)
+        words = [w for w in words if w.lower() not in ("verify", "verificar")]
+        if words and not words[0].isdigit():
+            raise AdminError("uso: audit [verify] [N]")
+        limit = int(words[0]) if words else 100
+        reply = self.link.call("audit", limit=limit, verify=verify)
+        entries = reply["entries"]
+        if not entries:
+            self.out(f"  {D}nenhum evento registrado{R}")
+        for event in entries:
+            when = time.strftime("%d/%m %H:%M:%S", time.localtime(event["ts"]))
+            extra = " ".join(filter(None, (event.get("target"), event.get("detail"))))
+            self.out(f"  {D}{event['seq']:>6}{R} {D}{when}{R} {C}{event['actor']:<10}{R} "
+                     f"{B}{event['action']:<14}{R} {extra} {D}{event['hash']}{R}")
+        self.out(f"  {D}{reply['shown']} de {reply['total']} evento(s); senhas, nicks e textos de "
+                 f"mensagens nunca entram no log{R}")
+        if verify:
+            state = (f"{G}corrente íntegra{R}" if reply["ok"] else
+                     f"{M}corrente quebrada no evento {reply['broken']}{R}")
+            self.out(f"  {B}verificação{R} {reply['checked']} registro(s): {state}")
+        return entries
+
     def cmd_help(self, args):
         self.out(f"  {B}comandos{R} {D}(ou digite o número de uma opção do menu){R}")
         for name in ("health", "users", "user", "role", "ban", "unban", "kick", "bans", "channels", "chan",
-                     "chanrole", "policy", "chanunban", "guests", "ratelimit", "updaterepo", "notice", "announce"):
+                     "chanrole", "policy", "chanunban", "guests", "ratelimit", "updaterepo", "notice", "announce", "devices", "mfa", "audit"):
             self.out(f"  {C}{getattr(self, 'cmd_' + name).__doc__}{R}")
 
     @staticmethod
@@ -517,6 +578,9 @@ class Console:
                 (lambda r: r and self.cmd_updaterepo([r]))(self.ask("nova origem https://… ou github:dono/repo (Enter mantém, none volta ao padrão)")))),
             ("ligar/desligar acesso anônimo", lambda: self.cmd_guests(
                 ["off" if self.link.call("overview")["guests_allowed"] else "on"])),
+            ("dispositivos de um nick", lambda: self.cmd_devices([self.ask("nick")])),
+            ("2FA de um nick", lambda: self.cmd_mfa([self.ask("nick")])),
+            ("registro de auditoria", lambda: self.cmd_audit(["verify"])),
         ]
         while True:
             self.out("")

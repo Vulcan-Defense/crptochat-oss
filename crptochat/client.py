@@ -27,7 +27,7 @@ import os
 import ssl
 import time
 
-from . import __version__, crypto
+from . import __version__, crypto, dmlog, mfa
 from .crypto import Chain, CryptoError
 from .p2p import FileTransfers
 from .relayfile import RelayFiles
@@ -43,6 +43,7 @@ from .protocol import (
     encode,
     is_guest_nick,
     valid_chan,
+    valid_device,
     valid_nick,
 )
 from .store import Identity, Store
@@ -79,7 +80,16 @@ def _reply_of(payload: dict) -> dict | None:
     if isinstance(re_, dict) and _mid(re_.get("id")) and valid_nick(re_.get("n")):
         return {"id": re_["id"], "n": re_["n"], "q": str(re_.get("q") or "")[:QUOTE]}
     return None
-CLIENT_CAPS = ["dmr", "dr", "file2", "ci"]   # advertised to peers inside direct envelopes
+
+
+def _thread_of(payload: dict) -> str | None:
+    """Thread root, carried inside the encrypted body; never a wire field."""
+    return _mid(payload.get("th"))
+
+
+CLIENT_CAPS = ["dmr", "dr", "file2", "ci", "typ", "thr"]  # advertised inside direct envelopes
+TYPING_INTERVAL = 2.0       # seconds between "estou digitando" notifications
+TYPING_IDLE = 5.0           # auto-stop when the person walks away
 AUDIO_CHUNK = 20_000        # raw bytes per relayed envelope
 MAX_AUDIO = 1_500_000
 MAX_AUDIO_PARTIAL = 8       # clips being received at the same time
@@ -190,7 +200,8 @@ class ChatClient:
     def __init__(self, host: str, port: int, identity: Identity, store: Store, on_event,
                  tls: bool = True, pin: str | None = None, reg_token: str | None = None,
                  p2p_port: int = 0, p2p_host: str | None = None, download_dir: str | None = None,
-                 guest: bool = False, external_tls: bool = False, require_pin: bool = False):
+                 guest: bool = False, external_tls: bool = False, require_pin: bool = False,
+                 device_id: str | None = None, otp: str | None = None):
         self.host, self.port = host, port
         self.identity = identity
         self.store = store
@@ -201,6 +212,12 @@ class ChatClient:
         self.external_tls = external_tls
         self.pin = pin
         self.require_pin = require_pin          # refuse a server without a published TLS pin
+        # Optional server login hardening. Neither changes the Ed25519 identity:
+        # peers keep the same fingerprint/TOFU pin. OTP is consumed on connect.
+        self.device_id = str(device_id or "").lower() or None
+        self.otp = str(otp or "") or None
+        self.mfa_enabled = False
+        self.require_device = False
         self.reg_token = reg_token
         self.guest = guest
         self.caps = list(CLIENT_CAPS) + (["pq"] if crypto.HAS_MLKEM else [])   # what we tell peers we speak
@@ -236,6 +253,9 @@ class ChatClient:
         self._kicked = ""
         self._tasks: set[asyncio.Task] = set()
         self._audio_rx: dict[tuple, dict] = {}
+        # Typing indicators are live only: no mailbox, no disk, no history.
+        self._typing_sent: dict[str, float] = {}
+        self._typing_tasks: dict[str, asyncio.Task] = {}
         # Keys of private channels handed to us, end to end, by whoever invited
         # us (see invite): {chan: {"keys": (auth, psk, hkey), "by": nick}}. RAM only.
         self.invites: dict[str, dict] = {}
@@ -352,12 +372,18 @@ class ChatClient:
             self._dh = crypto.x_generate()
             self._kem = crypto.kem_generate() if crypto.HAS_MLKEM else None
             dh = crypto.x_pub(self._dh)
-            writer.write(encode({
+            auth_frame = {
                 "t": "auth", "id": 0, "nick": self.nick, "ik": b64e(self.identity.ik), "dh": b64e(dh),
                 "sig": b64e(crypto.sign(self.identity.key, crypto.auth_message(nonce, self.nick, dh))),
                 "dh_sig": b64e(crypto.sign(self.identity.key, crypto.dh_message(self.nick, dh))),
                 "reg_token": self.reg_token, "guest": self.guest, "ver": __version__,
-            }))
+            }
+            # Old servers ignore unknown fields; old clients simply omit these.
+            if self.device_id:
+                auth_frame["device"] = {"id": self.device_id}
+            if self.otp:
+                auth_frame["mfa"] = {"otp": self.otp}
+            writer.write(encode(auth_frame))
             reply = decode(await asyncio.wait_for(reader.readline(), 15))
             if reply.get("t") == "err":
                 raise FatalError(str(reply.get("msg")), str(reply.get("code")))
@@ -368,6 +394,10 @@ class ChatClient:
             raise
         self.nick = reply.get("nick") or self.nick
         self.role = str(reply.get("role") or "user")
+        self.mfa_enabled = bool(reply.get("mfa"))
+        self.require_device = bool(reply.get("require_device"))
+        self.device_id = str(reply.get("device") or self.device_id or "").lower() or None
+        self.otp = None                          # never replay a one-time code on reconnect
         if self.guest:
             self.sys(f"sessão anônima: você é {self.nick} só enquanto estiver conectado; nada foi registrado", "ok")
         if self.away:
@@ -821,13 +851,38 @@ class ChatClient:
                       level="warn", buffer=chan)
         return mid
 
+    def _log_dm(self, nick: str, text: str, mid: str | None, mine: bool, ttl: int = 0,
+                thread: str | None = None, ts: int | None = None) -> None:
+        """Opt-in local history: the relay never learns about this."""
+        if not mid or not self.store.dm_log(nick):
+            return
+        try:
+            dmlog.append(self.identity, self.store.server_id, nick,
+                         {"mid": mid, "nick": self.nick if mine else nick, "mine": mine,
+                          "text": text, "ttl": ttl, "thread": thread, "ts": ts or int(time.time())})
+        except OSError:
+            pass
+
+    def dm_history(self, nick: str | None = None, limit: int = 200) -> list[dict]:
+        """Decrypted local DM history, newest last (never asks the server)."""
+        server = self.store.server_id
+        convs = [nick] if nick else dmlog.conversations(self.identity, server)
+        out = []
+        for conv in convs:
+            out.extend(dmlog.read(self.identity, server, conv, limit))
+        out.sort(key=lambda r: r.get("ts", 0))
+        return out[-max(0, limit):]
+
     def _emit_own(self, buffer: str, text: str, mid: str, ttl: int, payload: dict) -> None:
         note = _annotations(payload, buffer, self.nick)
         if note:
             self.emit(note[0], **note[1])
         else:
+            thread = _thread_of(payload)
             self.emit("message", buffer=buffer, nick=self.nick, text=text, mine=True, ttl=ttl, mid=mid,
-                      reply=_reply_of(payload))
+                      reply=_reply_of(payload), thread=thread)
+            if buffer.startswith("@"):
+                self._log_dm(buffer[1:], text, mid, True, ttl, thread)
 
     def _on_msg(self, msg: dict) -> None:
         ch = self.channels.get(msg["chan"])
@@ -860,7 +915,7 @@ class ChatClient:
             self.emit(note[0], **note[1])
             return
         self.emit("message", buffer=ch.name, nick=peer.nick, text=text, mine=False, ttl=ttl,
-                  mid=_mid(payload.get("id")), reply=_reply_of(payload))
+                  mid=_mid(payload.get("id")), reply=_reply_of(payload), thread=_thread_of(payload))
 
     # -------------------------------------------------- direct envelopes
 
@@ -981,11 +1036,16 @@ class ChatClient:
             ids = [i for i in inner.get("ids") or [] if _mid(i)][:200] if isinstance(inner.get("ids"), list) else []
             if ids and self.receipts:
                 self.emit("read", buffer="@" + peer.nick, nick=peer.nick, ids=ids)
+        elif kind == "typ" and not sent:
+            self.emit("typing", buffer="@" + peer.nick, nick=peer.nick, active=bool(inner.get("on")))
         elif kind == "dm" and sent:
             if "x" in inner:
                 ttl = self._effective_ttl(inner.get("ttl"), self.dm_ttl(peer.nick))
-                self.emit("message", buffer="@" + peer.nick, nick=peer.nick, text=str(inner.get("x"))[:MAX_TEXT],
-                          mine=False, ttl=ttl, sent=sent, mid=_mid(inner.get("id")), reply=_reply_of(inner))
+                text = str(inner.get("x"))[:MAX_TEXT]
+                mid, thread = _mid(inner.get("id")), _thread_of(inner)
+                self.emit("message", buffer="@" + peer.nick, nick=peer.nick, text=text,
+                          mine=False, ttl=ttl, sent=sent, mid=mid, reply=_reply_of(inner), thread=thread)
+                self._log_dm(peer.nick, text, mid, False, ttl, thread, sent)
         elif kind == "dm":
             if self.away and not inner.get("auto") and peer.key not in self._away_told:
                 # Like IRC's away, but the text goes end to end and each
@@ -997,8 +1057,11 @@ class ChatClient:
                 except (ChatError, CryptoError):
                     pass
             ttl = self._effective_ttl(inner.get("ttl"), self.dm_ttl(peer.nick))
-            self.emit("message", buffer="@" + peer.nick, nick=peer.nick, text=str(inner.get("x"))[:MAX_TEXT],
-                      mine=False, ttl=ttl, mid=_mid(inner.get("id")), reply=_reply_of(inner))
+            text = str(inner.get("x"))[:MAX_TEXT]
+            mid, thread = _mid(inner.get("id")), _thread_of(inner)
+            self.emit("message", buffer="@" + peer.nick, nick=peer.nick, text=text,
+                      mine=False, ttl=ttl, mid=mid, reply=_reply_of(inner), thread=thread)
+            self._log_dm(peer.nick, text, mid, False, ttl, thread)
         elif kind == "ttl":
             # disappearing messages for this conversation, agreed end to end
             seconds = inner.get("s")
@@ -1093,9 +1156,61 @@ class ChatClient:
         except (ChatError, CryptoError):
             pass
 
+    def notify_typing(self, nick: str, active: bool = True) -> None:
+        """Tell one peer we are typing, encrypted and only while online.
+
+        Throttled locally: at most one start every two seconds, with an
+        automatic stop after five seconds of inactivity. Nothing is stored in
+        the mailbox, the database or the conversation.
+        """
+        key = nick.lower()
+        peer = self.peers.get(key)
+        if not peer or not peer.trusted or not peer.dh:
+            return
+        if peer.caps is None:
+            # Probe once; older clients simply ignore it. The next keystroke
+            # will carry the indicator once their answer arrives.
+            try:
+                self.send_direct(peer, {"k": "hi", "cv": self.caps})
+            except (ChatError, CryptoError):
+                pass
+            return
+        if "typ" not in peer.caps:
+            return
+        now = time.monotonic()
+        task = self._typing_tasks.pop(key, None)
+        if task is not None:
+            task.cancel()
+        if not active:
+            if not self._typing_sent.pop(key, None):
+                return
+            try:
+                self.send_direct(peer, {"k": "typ", "on": False})
+            except (ChatError, CryptoError):
+                pass
+            return
+        if now - self._typing_sent.get(key, 0) < TYPING_INTERVAL:
+            # Keep the auto-stop alive without putting another frame on the wire.
+            self._schedule_typing_stop(key, peer.nick)
+            return
+        self._typing_sent[key] = now
+        try:
+            self.send_direct(peer, {"k": "typ", "on": True})
+        except (ChatError, CryptoError):
+            self._typing_sent.pop(key, None)
+            return
+        self._schedule_typing_stop(key, peer.nick)
+
+    def _schedule_typing_stop(self, key: str, nick: str) -> None:
+        async def stop():
+            await asyncio.sleep(TYPING_IDLE)
+            if time.monotonic() - self._typing_sent.get(key, 0) >= TYPING_IDLE - 0.1:
+                self.notify_typing(nick, False)
+        self._typing_tasks[key] = self.spawn(stop())
+
     async def annotate(self, buffer: str, kind: str, target: dict, value: str = "") -> None:
-        """React to, edit or delete a message (target: {"id", "n", "text"}).
-        Older clients see the fallback text instead."""
+        """React to, edit, delete or start a thread on a message
+        (target: {"id", "n", "text"}). Older clients see the fallback text."""
         quote = str(target.get("text") or "")[:40]
         if kind == "react":
             value = value.strip()[:MAX_REACTION]
@@ -1107,6 +1222,9 @@ class ChatClient:
         elif kind == "reply":
             extra = {"re": {"id": target["id"], "n": target["n"], "q": str(target.get("text") or "")[:QUOTE]}}
             text = value
+        elif kind == "thread":
+            extra = {"th": target["id"]}
+            text = value or f"[thread] {quote}"
         else:
             raise ChatError("ação desconhecida")
         if buffer.startswith("#"):
@@ -1565,3 +1683,71 @@ class ChatClient:
         ch.epoch = int(reply.get("epoch") or new_epoch)
         ch.chain = Chain()                                    # nobody else is in the channel now
         return reply
+
+    # --------------------------------- registered devices and second factor
+
+    def _need_server_cap(self, cap: str) -> None:
+        if self.server_caps and cap not in self.server_caps:
+            raise ChatError(f"este servidor ainda não tem suporte a {cap}")
+
+    async def devices(self) -> tuple[list[dict], bool]:
+        """List this account's registered devices and the require_device flag."""
+        self._need_server_cap("devices")
+        reply = await self.request({"t": "devices"})
+        items = [{"id": str(d.get("id") or ""), "label": str(d.get("label") or ""),
+                  "created": int(d.get("created") or 0),
+                  "last_seen": int(d["last_seen"]) if isinstance(d.get("last_seen"), int) else None,
+                  "revoked": bool(d.get("revoked")), "fp": str(d.get("fp") or "")}
+                 for d in (reply.get("devices") or []) if isinstance(d, dict)]
+        self.require_device = bool(reply.get("require_device"))
+        return items, self.require_device
+
+    async def device_add(self, device_id: str, label: str = "") -> dict:
+        device_id = str(device_id or "").lower()
+        if not valid_device(device_id):
+            raise ChatError("id inválido: use de 3 a 32 letras, números, _ ou -")
+        self._need_server_cap("devices")
+        # Signed with the account key, so the device key never changes and the
+        # peers' TOFU pins stay valid.
+        sig = crypto.sign(self.identity.key, crypto.device_message(self.nick, device_id, self.identity.ik))
+        # `request()` owns the "id" field (the reply id), so the device id has
+        # its own name on the wire.
+        return await self.request({"t": "device_add", "dev": device_id, "label": label, "sig": b64e(sig)})
+
+    async def device_revoke(self, device_id: str) -> dict:
+        self._need_server_cap("devices")
+        return await self.request({"t": "device_revoke", "dev": str(device_id or "").lower()})
+
+    async def device_require(self, on: bool) -> bool:
+        self._need_server_cap("devices")
+        reply = await self.request({"t": "device_require", "on": bool(on)})
+        self.require_device = bool(reply.get("require_device"))
+        return self.require_device
+
+    async def mfa_status(self) -> dict:
+        self._need_server_cap("mfa")
+        reply = await self.request({"t": "mfa_status"})
+        self.mfa_enabled = bool(reply.get("mfa"))
+        return {"mfa": self.mfa_enabled, "pending": bool(reply.get("pending")),
+                "recovery_left": int(reply.get("recovery_left") or 0), "created": reply.get("created")}
+
+    async def mfa_enroll(self) -> dict:
+        """Generate a secret locally; the server only stores it sealed."""
+        self._need_server_cap("mfa")
+        secret = mfa.secret()
+        reply = await self.request({"t": "mfa_enroll", "secret": b64e(secret)})
+        return {"secret": str(reply.get("secret") or ""), "uri": str(reply.get("uri") or ""),
+                "recovery": [str(c) for c in (reply.get("recovery") or [])],
+                "expires": int(reply.get("expires") or 0)}
+
+    async def mfa_confirm(self, code: str) -> bool:
+        self._need_server_cap("mfa")
+        reply = await self.request({"t": "mfa_confirm", "mfa": {"otp": str(code or "")}})
+        self.mfa_enabled = bool(reply.get("mfa"))
+        return self.mfa_enabled
+
+    async def mfa_disable(self, code: str) -> bool:
+        self._need_server_cap("mfa")
+        await self.request({"t": "mfa_disable", "mfa": {"otp": str(code or "")}})
+        self.mfa_enabled = False
+        return True                          # request() already raised on any failure

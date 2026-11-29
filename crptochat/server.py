@@ -27,11 +27,12 @@ import time
 from collections import Counter, deque
 
 from . import __version__
-from . import crypto
+from . import crypto, mfa
 from .ratelimit import Bucket, Limits, SessionLimits, Strikes, recall, remember
 from .protocol import (
     DEFAULT_PORT,
     GUEST_PREFIX,
+    OTP_RE,
     MAX_BODY,
     MAX_CHANNEL_MEMBERS,
     MAX_CHANNELS_PER_USER,
@@ -45,6 +46,7 @@ from .protocol import (
     encode,
     is_guest_nick,
     valid_chan,
+    valid_device,
     valid_nick,
 )
 
@@ -130,6 +132,49 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value BLOB
 );
+-- Administrative/access events, never message content. Each row carries the
+-- previous row's hash, so removing or editing a line breaks the chain.
+CREATE TABLE IF NOT EXISTS audit_log (
+    seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts     INTEGER NOT NULL,
+    actor  TEXT NOT NULL,                 -- nickname or "admin" (local console)
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',      -- nick/channel, no free-form text
+    detail TEXT NOT NULL DEFAULT '',      -- allowlisted values only
+    prev   TEXT NOT NULL,
+    hash   TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'audit_log é somente-anexo'); END;
+CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'audit_log é somente-anexo'); END;
+-- Registered devices reuse the account's identity key, so peers keep their
+-- TOFU pins. Revocation only affects server login (see require_device).
+CREATE TABLE IF NOT EXISTS devices (
+    nick_lower TEXT NOT NULL,
+    device_id  TEXT NOT NULL,
+    ik         BLOB NOT NULL,
+    label      TEXT NOT NULL DEFAULT '',
+    created    INTEGER NOT NULL,
+    last_seen  INTEGER,
+    revoked    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (nick_lower, device_id)
+);
+CREATE TABLE IF NOT EXISTS user_auth (
+    nick_lower     TEXT PRIMARY KEY,
+    require_device INTEGER NOT NULL DEFAULT 0,
+    mfa_secret     BLOB,          -- sealed with the server's own key
+    mfa_pending    BLOB,          -- sealed secret awaiting confirmation
+    mfa_pending_ts INTEGER,
+    mfa_last       INTEGER NOT NULL DEFAULT -1,
+    mfa_created    INTEGER
+);
+CREATE TABLE IF NOT EXISTS mfa_recovery (
+    nick_lower TEXT NOT NULL,
+    code_hash  BLOB NOT NULL,
+    used       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (nick_lower, code_hash)
+);
 """
 
 # Columns added after the first release (existing databases are upgraded).
@@ -148,7 +193,7 @@ MIGRATIONS = [
 
 # Optional features this server speaks, announced in the welcome frame so
 # that newer clients can adapt to older servers and the other way round.
-CAPS = {"ratelimit", "ttl", "relayfile", "history", "mailbox", "announce"}
+CAPS = {"ratelimit", "ttl", "relayfile", "history", "mailbox", "announce", "devices", "mfa"}
 MAX_ANNOUNCEMENTS = 10          # pinned notices shown in #lobby at the same time
 ANNOUNCE_TEXT = 500
 ANNOUNCE_LEVELS = ("info", "important")
@@ -201,6 +246,7 @@ class Session:
         self.nick: str | None = None
         self.key: str | None = None      # nick.lower()
         self.ik = b""
+        self.device_id: str = ""        # registered device used in this login
         self.dh = b""
         self.dh_sig = b""
         self.guest = False
@@ -336,6 +382,21 @@ class Server:
             self.db.execute("INSERT INTO meta VALUES ('mail_salt', ?)", row)
             self.db.commit()
         self._mail_salt = bytes(row[0])
+        # Anchor for the audit hash chain. Kept in meta like the other salts:
+        # `audit verify` recomputes every link so edits/deletions are visible.
+        row = self.db.execute("SELECT value FROM meta WHERE key='audit_anchor'").fetchone()
+        if not row:
+            row = (os.urandom(32),)
+            self.db.execute("INSERT INTO meta VALUES ('audit_anchor', ?)", row)
+            self.db.commit()
+        self._audit_anchor = bytes(row[0])
+        row = self.db.execute("SELECT value FROM meta WHERE key='mfa_salt'").fetchone()
+        if not row:
+            row = (os.urandom(32),)
+            self.db.execute("INSERT INTO meta VALUES ('mfa_salt', ?)", row)
+            self.db.commit()
+        self._mfa_salt = bytes(row[0])
+        self._mfa_key = crypto.hkdf(self._mfa_salt, b"crptochat-mfa-storage")
         self._policies: dict[str, dict] = {}
         # Channel bans of anonymous users: they have no account to ban, so the
         # address is kept (in RAM only, never shown) until the server restarts.
@@ -533,9 +594,19 @@ class Server:
         tr = self._transfer(sess, msg.get("tid"), "to")
         if tr["accepted"]:
             raise Refuse("state", "transferência já aceita")
+        # A receiver with a valid .part asks to start from the last chunk it
+        # already checked. The relay does not see the file, so it cannot verify
+        # the skip: the final SHA-256 (inside the encrypted offer) still does.
+        resume = msg.get("resume", 0)
+        last = (tr["size"] + crypto.FILE_CHUNK - 1) // crypto.FILE_CHUNK
+        if (isinstance(resume, bool) or not isinstance(resume, int) or not 0 <= resume <= last):
+            raise Refuse("bad_request", "ponto de retomada inválido")
         tr["accepted"] = True
+        tr["next"] = resume
+        tr["acked"] = resume - 1
+        tr["sent"] = resume * (crypto.FILE_CHUNK + 16)     # accounted against the size cap
         tr["at"] = time.monotonic()
-        tr["from"].send({"t": "file_go", "tid": msg["tid"], "nick": sess.nick})
+        tr["from"].send({"t": "file_go", "tid": msg["tid"], "nick": sess.nick, "resume": resume})
         return {}
 
     def _op_file_chunk(self, sess: Session, msg: dict) -> None:
@@ -803,6 +874,59 @@ class Server:
             raise Refuse("no_ban", f"'{nick}' não está banido")
         return {"nick": nick, "ip": ips}
 
+    # ------------------------------------------------- devices and second factor
+
+    def _seal_mfa(self, secret: bytes) -> bytes:
+        return crypto.seal(self._mfa_key, secret, b"crptochat-mfa-secret")
+
+    def _unseal_mfa(self, blob) -> bytes | None:
+        if not blob:
+            return None
+        try:
+            return crypto.unseal(self._mfa_key, bytes(blob), b"crptochat-mfa-secret")
+        except crypto.CryptoError:
+            return None
+
+    def _auth_row(self, key: str) -> dict:
+        row = self.db.execute("SELECT require_device,mfa_secret,mfa_pending,mfa_pending_ts,mfa_last,mfa_created "
+                              "FROM user_auth WHERE nick_lower=?", (key,)).fetchone()
+        if not row:
+            return {"require_device": False, "mfa_secret": None, "mfa_pending": None,
+                    "mfa_pending_ts": 0, "mfa_last": -1, "mfa_created": None}
+        return dict(zip(("require_device", "mfa_secret", "mfa_pending", "mfa_pending_ts",
+                         "mfa_last", "mfa_created"), row))
+
+    @staticmethod
+    def _otp(msg: dict) -> str:
+        value = msg.get("mfa")
+        code = value.get("otp") if isinstance(value, dict) else None
+        return str(code or msg.get("otp") or "")
+
+    def _mfa_check(self, key: str, code: str) -> bool:
+        """Check a TOTP code or a single-use recovery code, and consume it."""
+        auth = self._auth_row(key)
+        secret = self._unseal_mfa(auth["mfa_secret"])
+        if secret is None:
+            return False
+        counter = mfa.verify(secret, code, digits=mfa.DIGITS, period=mfa.PERIOD)
+        if counter is not None:
+            if counter <= int(auth["mfa_last"]):
+                return False                      # no replay of the same time step
+            self.db.execute("UPDATE user_auth SET mfa_last=? WHERE nick_lower=?", (counter, key))
+            self.db.commit()
+            self._audit("mfa_ok", key, "method=totp", actor=key)
+            return True
+        if not isinstance(code, str) or not OTP_RE.fullmatch(code):
+            return False
+        cur = self.db.execute("UPDATE mfa_recovery SET used=1 WHERE nick_lower=? AND code_hash=? AND used=0",
+                              (key, mfa.code_tag(self._mfa_salt, code)))
+        self.db.commit()
+        if cur.rowcount:
+            self._audit("mfa_ok", key, "method=recovery", actor=key)
+            return True
+        self._audit("mfa_fail", key, actor=key)
+        return False
+
     # ----------------------------------------------------------------- auth
 
     def _auth(self, sess: Session, msg: dict) -> dict:
@@ -842,6 +966,17 @@ class Server:
         if not crypto.verify(ik, dh_sig, crypto.dh_message(nick, dh)):
             raise Refuse("bad_auth", "assinatura inválida")
 
+        # New optional fields: a registered device id and/or a 2FA code. Both
+        # are absent in old clients, which keep working exactly as before.
+        device = msg.get("device")
+        if device is not None and not isinstance(device, dict):
+            raise Refuse("bad_request", "dispositivo inválido")
+        if guest and device is not None:
+            raise Refuse("bad_request", "sessões anônimas não usam dispositivos registrados")
+        device_id = str(device.get("id") or "").lower() if device else ""
+        if device is not None and not valid_device(device_id):
+            raise Refuse("bad_request", "id de dispositivo inválido")
+
         if guest:
             # Anonymous access: nothing is registered. The nickname is derived
             # from the throwaway key, so it cannot collide with or imitate anyone.
@@ -875,14 +1010,165 @@ class Server:
                 self.db.commit()
                 registered = True
 
+        auth = self._auth_row(key)
+        if device_id:
+            dev = self.db.execute("SELECT ik,revoked FROM devices WHERE nick_lower=? AND device_id=?",
+                                  (key, device_id)).fetchone()
+            if not dev:
+                raise Refuse("device_unknown", f"dispositivo '{device_id}' não está registrado neste nick")
+            if dev[1]:
+                raise Refuse("device_revoked", "este dispositivo foi revogado; registre outro")
+            if not hmac.compare_digest(bytes(dev[0]), ik):
+                raise Refuse("nick_taken", "a chave deste dispositivo não é a chave do nick")
+            self.db.execute("UPDATE devices SET last_seen=? WHERE nick_lower=? AND device_id=?",
+                            (int(time.time()), key, device_id))
+            self.db.commit()
+        elif auth["require_device"]:
+            raise Refuse("device_required", "este nick exige um dispositivo registrado: informe o id no login "
+                                            "ou desative a exigência no console/TUI")
+
+        code = self._otp(msg)
+        enabled = self._unseal_mfa(auth["mfa_secret"]) is not None
+        if code:
+            if not self._mfa_check(key, code):
+                raise Refuse("mfa_invalid", "código 2FA inválido ou já usado")
+        elif enabled:
+            self._audit("mfa_fail", key, "missing", actor=key)
+            raise Refuse("mfa_required", "este nick exige código 2FA; informe-o no login (clientes antigos "
+                                         "precisam ser atualizados)")
+
         old = self.sessions.get(key)
         if old is not None:
             self._disconnect(old, {"t": "kicked", "msg": "sessão substituída por um novo login"})
         sess.nick, sess.key, sess.ik, sess.dh, sess.dh_sig = nick, key, ik, dh, dh_sig
+        sess.device_id = device_id
         sess.guest, sess.role = guest, role
         sess.rl = SessionLimits(self.limits, guest)
         self.sessions[key] = sess
-        return {"nick": nick, "registered": registered, "role": role, "guest": guest}
+        if not guest:
+            self._audit("register" if registered else "login", nick,
+                        f"device={device_id}" if device_id else "", actor="server")
+        return {"nick": nick, "registered": registered, "role": role, "guest": guest,
+                "mfa": enabled, "require_device": bool(auth["require_device"]), "device": device_id}
+
+    # ------------------------------------------- registered devices and MFA
+
+    def _op_devices(self, sess: Session, msg: dict) -> dict:
+        self._registered(sess, "dispositivos")
+        rows = self.db.execute("SELECT device_id,label,created,last_seen,revoked,ik FROM devices "
+                               "WHERE nick_lower=? ORDER BY device_id", (sess.key,)).fetchall()
+        devices = [{"id": r[0], "label": r[1], "created": r[2], "last_seen": r[3],
+                    "revoked": bool(r[4]), "fp": crypto.fingerprint(bytes(r[5]))[:16]} for r in rows]
+        return {"devices": devices, "require_device": bool(self._auth_row(sess.key)["require_device"])}
+
+    def _op_device_add(self, sess: Session, msg: dict) -> dict:
+        self._registered(sess, "dispositivos")
+        device_id = str(msg.get("dev") or "").lower()
+        if not valid_device(device_id):
+            raise Refuse("bad_request", "id de dispositivo inválido (3-32 letras, números, _ ou -)")
+        label = " ".join(str(msg.get("label") or "").split())[:60]
+        try:
+            sig = b64d(msg.get("sig"), 64)
+        except ProtocolError:
+            raise Refuse("bad_request", "assinatura do dispositivo inválida") from None
+        # The device key is the account key: the signature proves possession
+        # without changing what peers pinned (TOFU stays intact).
+        if not crypto.verify(sess.ik, sig, crypto.device_message(sess.nick, device_id, sess.ik)):
+            raise Refuse("bad_request", "assinatura do dispositivo inválida")
+        count = self.db.execute("SELECT COUNT(*) FROM devices WHERE nick_lower=? AND revoked=0",
+                                (sess.key,)).fetchone()[0]
+        old = self.db.execute("SELECT 1 FROM devices WHERE nick_lower=? AND device_id=?",
+                              (sess.key, device_id)).fetchone()
+        if not old and count >= 10:
+            raise Refuse("limit", "no máximo 10 dispositivos registrados; revogue um antes")
+        self.db.execute("INSERT OR REPLACE INTO devices (nick_lower,device_id,ik,label,created,last_seen,revoked) "
+                        "VALUES (?,?,?,?,?,?,0)", (sess.key, device_id, sess.ik, label,
+                                                   int(time.time()), int(time.time())))
+        self.db.commit()
+        self._audit("device_add", device_id, f"nick={sess.nick} label={label}", actor=sess.nick)
+        return {"device": device_id, "label": label}
+
+    def _op_device_revoke(self, sess: Session, msg: dict) -> dict:
+        self._registered(sess, "dispositivos")
+        device_id = str(msg.get("dev") or "").lower()
+        if not valid_device(device_id):
+            raise Refuse("bad_request", "id de dispositivo inválido")
+        if device_id == sess.device_id:
+            raise Refuse("denied", "você não pode revogar o dispositivo desta sessão")
+        cur = self.db.execute("UPDATE devices SET revoked=1 WHERE nick_lower=? AND device_id=? AND revoked=0",
+                              (sess.key, device_id))
+        self.db.commit()
+        if not cur.rowcount:
+            raise Refuse("no_device", "dispositivo não encontrado ou já revogado")
+        self._audit("device_revoke", device_id, f"nick={sess.nick}", actor=sess.nick)
+        return {"device": device_id, "revoked": True}
+
+    def _op_device_require(self, sess: Session, msg: dict) -> dict:
+        self._registered(sess, "dispositivos")
+        on = bool(msg.get("on"))
+        if on and not sess.device_id:
+            raise Refuse("denied", "registre este dispositivo (/devices add ID) antes de exigir dispositivos")
+        self.db.execute("INSERT INTO user_auth (nick_lower,require_device) VALUES (?,?) "
+                        "ON CONFLICT(nick_lower) DO UPDATE SET require_device=excluded.require_device",
+                        (sess.key, int(on)))
+        self.db.commit()
+        self._audit("device_require", sess.nick, f"on={on}", actor=sess.nick)
+        return {"require_device": on}
+
+    def _op_mfa_status(self, sess: Session, msg: dict) -> dict:
+        self._registered(sess, "2FA")
+        auth = self._auth_row(sess.key)
+        left = self.db.execute("SELECT COUNT(*) FROM mfa_recovery WHERE nick_lower=? AND used=0",
+                               (sess.key,)).fetchone()[0]
+        return {"mfa": self._unseal_mfa(auth["mfa_secret"]) is not None,
+                "pending": self._unseal_mfa(auth["mfa_pending"]) is not None,
+                "recovery_left": left, "created": auth["mfa_created"]}
+
+    def _op_mfa_enroll(self, sess: Session, msg: dict) -> dict:
+        self._registered(sess, "2FA")
+        try:
+            secret = b64d(msg.get("secret"), mfa.SECRET_BYTES)
+        except ProtocolError:
+            raise Refuse("bad_request", "segredo 2FA inválido") from None
+        codes = mfa.recovery_codes()
+        now = int(time.time())
+        self.db.execute("INSERT INTO user_auth (nick_lower,mfa_pending,mfa_pending_ts) VALUES (?,?,?) "
+                        "ON CONFLICT(nick_lower) DO UPDATE SET mfa_pending=excluded.mfa_pending,"
+                        "mfa_pending_ts=excluded.mfa_pending_ts",
+                        (sess.key, self._seal_mfa(secret), now))
+        self.db.execute("DELETE FROM mfa_recovery WHERE nick_lower=?", (sess.key,))
+        self.db.executemany("INSERT INTO mfa_recovery (nick_lower,code_hash) VALUES (?,?)",
+                            [(sess.key, mfa.code_tag(self._mfa_salt, code)) for code in codes])
+        self.db.commit()
+        self._audit("mfa_enroll", sess.nick, "method=totp", actor=sess.nick)
+        return {"secret": mfa.base32(secret), "uri": mfa.uri(sess.nick, secret), "recovery": codes,
+                "expires": now + 300}
+
+    def _op_mfa_confirm(self, sess: Session, msg: dict) -> dict:
+        self._registered(sess, "2FA")
+        auth = self._auth_row(sess.key)
+        secret = self._unseal_mfa(auth["mfa_pending"])
+        if secret is None or int(time.time()) - int(auth["mfa_pending_ts"] or 0) > 300:
+            raise Refuse("enroll_expired", "solicitação de 2FA expirou; comece de novo")
+        if mfa.verify(secret, self._otp(msg)) is None:
+            raise Refuse("mfa_invalid", "código 2FA inválido")
+        self.db.execute("UPDATE user_auth SET mfa_secret=mfa_pending,mfa_pending=NULL,mfa_pending_ts=NULL,"
+                        "mfa_last=-1,mfa_created=? WHERE nick_lower=?", (int(time.time()), sess.key))
+        self.db.commit()
+        self._audit("mfa_confirm", sess.nick, "method=totp", actor=sess.nick)
+        return {"mfa": True}
+
+    def _op_mfa_disable(self, sess: Session, msg: dict) -> dict:
+        self._registered(sess, "2FA")
+        auth = self._auth_row(sess.key)
+        if not self._mfa_check(sess.key, self._otp(msg)):
+            raise Refuse("mfa_invalid", "código 2FA inválido ou já usado")
+        self.db.execute("UPDATE user_auth SET mfa_secret=NULL,mfa_pending=NULL,mfa_pending_ts=NULL,"
+                        "mfa_last=-1,mfa_created=NULL WHERE nick_lower=?", (sess.key,))
+        self.db.execute("DELETE FROM mfa_recovery WHERE nick_lower=?", (sess.key,))
+        self.db.commit()
+        self._audit("mfa_disable", sess.nick, actor=sess.nick)
+        return {"mfa": False}
 
     # ---------------------------------------------------------------- users
 
@@ -960,6 +1246,7 @@ class Server:
             raise Refuse("offline", f"{nick} está offline")
         self.counters["kicks"] += 1
         self._disconnect(other, {"t": "kicked", "msg": f"desconectado pela moderação ({sess.nick})"})
+        self._audit("gkick", other.nick, actor=sess.nick)
         return {"nick": other.nick}
 
     def _op_gban(self, sess: Session, msg: dict) -> dict:
@@ -968,14 +1255,18 @@ class Server:
         minutes = msg.get("minutes") or 0
         if not isinstance(minutes, int) or not 0 <= minutes <= 60 * 24 * 3650:
             raise Refuse("bad_request", "duração inválida")
-        return self.ban(nick, minutes, str(msg.get("reason") or ""), bool(msg.get("ip")))
+        result = self.ban(nick, minutes, str(msg.get("reason") or ""), bool(msg.get("ip")))
+        self._audit("gban", result["nick"], f"minutes={minutes} ip={bool(msg.get('ip'))}", actor=sess.nick)
+        return result
 
     def _op_gunban(self, sess: Session, msg: dict) -> dict:
         self._staff(sess)
         nick = msg.get("nick")
         if not valid_nick(nick):
             raise Refuse("bad_nick", "nickname inválido")
-        return self.unban(nick)
+        result = self.unban(nick)
+        self._audit("gunban", nick, actor=sess.nick)
+        return result
 
     # ------------------------------------------------------- channel access
 
@@ -1058,6 +1349,7 @@ class Server:
         self.db.execute("INSERT INTO channels (name, private, salt, verifier, created) VALUES (?,?,?,?,?)",
                         (chan, int(private), salt, verifier, int(time.time())))
         self._set_chan_role(chan, sess.key, "owner")
+        self._audit("chan_create", chan, f"private={private}", actor=sess.nick)
         return {"chan": chan, "private": private}
 
     def _op_join(self, sess: Session, msg: dict) -> dict:
@@ -1221,6 +1513,7 @@ class Server:
         self._set_chan_role(chan, key, role)
         self._chan_send(chan, {"t": "chan_role", "chan": chan, "nick": nick,
                                "role": role if role != "member" else None, "by": sess.nick})
+        self._audit("chan_role", nick, f"chan={chan} role={role}", actor=sess.nick)
         return {"nick": nick, "role": role}
 
     def _op_kick(self, sess: Session, msg: dict) -> dict:
@@ -1232,6 +1525,7 @@ class Server:
         self.counters["kicks"] += 1
         other.send({"t": "kicked_from", "chan": chan, "by": sess.nick})
         self._leave(other, chan, kicked_by=sess.nick)
+        self._audit("chan_kick", other.nick, f"chan={chan}", actor=sess.nick)
         return {"nick": other.nick}
 
     def _op_chan_ban(self, sess: Session, msg: dict) -> dict:
@@ -1247,6 +1541,7 @@ class Server:
             self.db.commit()
             if not removed:
                 raise Refuse("no_ban", f"{nick} não está banido de {chan}")
+            self._audit("chan_unban", nick, f"chan={chan}", actor=sess.nick)
             return {"nick": nick, "on": False}
         key, other, _ = self._chan_target(sess, chan, nick)
         if other and other.guest:
@@ -1259,6 +1554,7 @@ class Server:
         if other:
             other.send({"t": "kicked_from", "chan": chan, "by": sess.nick, "banned": True})
             self._leave(other, chan, kicked_by=sess.nick)
+        self._audit("chan_ban", other.nick if other else nick, f"chan={chan}", actor=sess.nick)
         return {"nick": other.nick if other else nick, "on": True}
 
     def _op_chan_bans(self, sess: Session, msg: dict) -> dict:
@@ -1482,6 +1778,7 @@ class Server:
                 other.send({"t": "kicked_from", "chan": chan, "by": sess.nick,
                             "msg": "a senha do canal mudou: entre de novo com a nova senha"})
                 self._leave(other, chan, kicked_by=sess.nick)
+        self._audit("chanpass", chan, f"epoch={epoch} kept={kept}", actor=sess.nick)
         return {"epoch": epoch, "kept": kept}
 
     def _op_policy(self, sess: Session, msg: dict) -> dict:
@@ -1495,6 +1792,7 @@ class Server:
             raise Refuse("bad_request", "políticas inválidas")
         policy = self.set_policy(chan, changes)
         self._chan_send(chan, {"t": "policy", "chan": chan, "policy": policy, "by": sess.nick})
+        self._audit("chan_policy", chan, ",".join(sorted(changes)), actor=sess.nick)
         return {"policy": policy}
 
     def _op_invite(self, sess: Session, msg: dict) -> dict:
@@ -1568,6 +1866,8 @@ class Server:
         for key_id, pub in parsed[:max(0, room)]:
             self.db.execute("INSERT OR IGNORE INTO onetime_keys VALUES (?,?,?)", (sess.key, key_id, pub))
         self.db.commit()
+        if spk_id is not None:
+            self._audit("prekey_reset", sess.nick, f"spk_id={spk_id}", actor=sess.nick)
         return self._prekey_status(sess.key)
 
     def _op_prekey_bundle(self, sess: Session, msg: dict) -> dict:
@@ -1650,6 +1950,85 @@ class Server:
             self.db.commit()
         return {}
 
+    # ----------------------------------------------------------- audit log
+
+    # Admin console operations worth recording. Only these keys are copied to
+    # the log: never `text`, `msg`, `reason`, salts, keys or encrypted blobs.
+    AUDIT_ADMIN = {
+        "role": ("role", "nick", ("role",)),
+        "ban": ("ban", "nick", ()),
+        "unban": ("unban", "nick", ()),
+        "kick": ("kick", "nick", ()),
+        "chan_role": ("chan_role", "chan", ("nick", "role")),
+        "chan_policy": ("chan_policy", "chan", ("set",)),
+        "chan_unban": ("chan_unban", "chan", ("nick",)),
+        "guests": ("guests", "", ("on",)),
+        "ratelimit": ("ratelimit", "", ("set", "reset")),
+        "update_repo": ("update_repo", "", ("repo",)),
+        "announce": ("announce", "", ("level", "days")),
+        "announce_del": ("announce_del", "", ("announcement",)),
+        "notice": ("notice", "", ("sent",)),
+        "device_revoke": ("device_revoke", "id", ("nick",)),
+        "mfa": ("mfa", "nick", ("set",)),
+    }
+
+    @staticmethod
+    def _audit_detail(source: dict, keys: tuple) -> str:
+        parts = []
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, dict):              # e.g. policy names, not values
+                value = ",".join(str(k) for k in sorted(value))
+            if value is not None:
+                parts.append(f"{key}={str(value)[:80]}")
+        return " ".join(parts)
+
+    def _audit(self, action: str, target: str = "", detail: str = "", actor: str = "server") -> None:
+        """Append one event and link it to the previous hash. Nothing here can
+        carry message content: callers pass names and short metadata only."""
+        row = self.db.execute("SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1").fetchone()
+        prev = row[0] if row else "0" * 64
+        ts = int(time.time())
+        body = json.dumps([ts, actor, action, str(target)[:80], str(detail)[:200], prev],
+                          separators=(",", ":"), ensure_ascii=False).encode()
+        digest = hmac.new(self._audit_anchor, body, hashlib.sha256).hexdigest()
+        self.db.execute("INSERT INTO audit_log (ts,actor,action,target,detail,prev,hash) VALUES (?,?,?,?,?,?,?)",
+                        (ts, actor, action, str(target)[:80], str(detail)[:200], prev, digest))
+        self.db.commit()
+
+    def audit(self, limit: int = 100, verify: bool = False) -> dict:
+        """Read the newest events and (optionally) verify every hash link."""
+        limit = min(500, max(1, int(limit)))
+        total = self.db.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]
+        rows = self.db.execute("SELECT seq,ts,actor,action,target,detail,hash FROM audit_log "
+                               "ORDER BY seq DESC LIMIT ?", (limit,)).fetchall()
+        out = [{"seq": r[0], "ts": r[1], "actor": r[2], "action": r[3],
+                "target": r[4], "detail": r[5], "hash": r[6][:16]} for r in rows]
+        result = {"entries": out, "total": total, "shown": len(out)}
+        if verify:
+            prev, checked, broken = "0" * 64, 0, None
+            for seq, ts, actor, action, target, detail, prev_row, digest in self.db.execute(
+                    "SELECT seq,ts,actor,action,target,detail,prev,hash FROM audit_log ORDER BY seq"):
+                body = json.dumps([ts, actor, action, target, detail, prev],
+                                  separators=(",", ":"), ensure_ascii=False).encode()
+                want = hmac.new(self._audit_anchor, body, hashlib.sha256).hexdigest()
+                checked += 1
+                if broken is None and (not hmac.compare_digest(prev_row, prev)
+                                       or not hmac.compare_digest(digest, want)):
+                    broken = seq
+                prev = digest                 # follow the stored chain, even if broken
+            result.update({"checked": checked, "ok": broken is None, "broken": broken})
+        return result
+
+    def _audit_admin(self, op: str, req: dict, reply: dict) -> None:
+        rule = self.AUDIT_ADMIN.get(op)
+        if not rule:
+            return
+        action, target_from, keys = rule
+        source = {**req, **reply}
+        self._audit(action, str(source.get(target_from) or ""),
+                    self._audit_detail(source, keys), actor="admin")
+
     # ----------------------------------------------------- admin (console)
 
     def admin(self, req: dict) -> dict:
@@ -1660,7 +2039,9 @@ class Server:
         if handler is None:
             return {"error": f"operação desconhecida: {op}"}
         try:
-            return {"ok": True, **(handler(req) or {})}
+            reply = handler(req) or {}
+            self._audit_admin(str(op), req, reply)
+            return {"ok": True, **reply}
         except Refuse as exc:
             return {"error": exc.msg}
         except (KeyError, TypeError, ValueError) as exc:
@@ -1677,6 +2058,10 @@ class Server:
             "ip_bans": count("SELECT COUNT(*) FROM ip_bans"),
             "channels": count("SELECT COUNT(*) FROM channels"), "active_channels": len(self.members),
         }
+
+    def _admin_audit(self, req: dict) -> dict:
+        """Append-only event log: names and metadata, never message content."""
+        return self.audit(req.get("limit") or 100, bool(req.get("verify")))
 
     def _admin_health(self, req: dict) -> dict:
         """Operational health, aggregated: counts only, no nick, address or content."""
@@ -1751,6 +2136,46 @@ class Server:
         user["chan_roles"] = [list(r) for r in self.db.execute(
             "SELECT chan, role FROM chan_roles WHERE nick_lower=? ORDER BY chan", (nick.lower(),))]
         return {"user": user}
+
+    def _admin_devices(self, req: dict) -> dict:
+        nick = str(req["nick"])
+        rows = self.db.execute("SELECT device_id,label,created,last_seen,revoked FROM devices "
+                               "WHERE nick_lower=? ORDER BY device_id", (nick.lower(),)).fetchall()
+        return {"devices": [{"id": r[0], "label": r[1], "created": r[2], "last_seen": r[3],
+                             "revoked": bool(r[4])} for r in rows],
+                "require_device": bool(self._auth_row(nick.lower())["require_device"])}
+
+    def _admin_device_revoke(self, req: dict) -> dict:
+        nick, device_id = str(req["nick"]), str(req["id"]).lower()
+        if not valid_device(device_id):
+            raise Refuse("bad_request", "id de dispositivo inválido")
+        cur = self.db.execute("UPDATE devices SET revoked=1 WHERE nick_lower=? AND device_id=? AND revoked=0",
+                              (nick.lower(), device_id))
+        self.db.commit()
+        if not cur.rowcount:
+            raise Refuse("no_device", "dispositivo não encontrado ou já revogado")
+        return {"nick": nick, "id": device_id, "revoked": True}
+
+    def _admin_mfa(self, req: dict) -> dict:
+        """Show or reset a user's second factor. Never returns a secret/code."""
+        nick = str(req["nick"])
+        key = nick.lower()
+        if not self.db.execute("SELECT 1 FROM users WHERE nick_lower=?", (key,)).fetchone():
+            raise Refuse("no_user", f"'{nick}' não é um nick registrado")
+        action = str(req.get("set") or "show").lower()
+        if action not in ("show", "status", "", "off", "disable", "reset"):
+            raise Refuse("bad_request", "use 'show' para consultar ou 'off' para desativar a 2FA; "
+                                        "a ativação é feita pelo próprio usuário no cliente")
+        if action in ("off", "disable", "reset"):
+            self.db.execute("UPDATE user_auth SET mfa_secret=NULL,mfa_pending=NULL,mfa_pending_ts=NULL,"
+                            "mfa_last=-1,mfa_created=NULL WHERE nick_lower=?", (key,))
+            self.db.execute("DELETE FROM mfa_recovery WHERE nick_lower=?", (key,))
+            self.db.commit()
+        auth = self._auth_row(key)
+        return {"nick": nick, "mfa": self._unseal_mfa(auth["mfa_secret"]) is not None,
+                "recovery_left": self.db.execute(
+                    "SELECT COUNT(*) FROM mfa_recovery WHERE nick_lower=? AND used=0", (key,)).fetchone()[0],
+                "changed": action in ("off", "disable", "reset")}
 
     def _admin_role(self, req: dict) -> dict:
         nick, role = str(req["nick"]), req["role"]
@@ -1958,11 +2383,15 @@ class Server:
 
     def _op_announce(self, sess: Session, msg: dict) -> dict:
         self._staff(sess, admin=True)
-        return self.add_announcement(msg.get("text"), msg.get("level") or "info", msg.get("days") or 0, sess.nick)
+        result = self.add_announcement(msg.get("text"), msg.get("level") or "info", msg.get("days") or 0, sess.nick)
+        self._audit("announce", "", f"id={result['announcement']} level={msg.get('level') or 'info'}", actor=sess.nick)
+        return result
 
     def _op_announce_del(self, sess: Session, msg: dict) -> dict:
         self._staff(sess, admin=True)
-        return self.remove_announcement(msg.get("announcement"))
+        result = self.remove_announcement(msg.get("announcement"))
+        self._audit("announce_del", "", f"id={result['removed']}", actor=sess.nick)
+        return result
 
     def _op_announcements(self, sess: Session, msg: dict) -> dict:
         return {"items": self.announcements()}

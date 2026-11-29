@@ -19,13 +19,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import os
 import re
 import time
 
 from . import crypto
 from .crypto import FILE_CHUNK, CryptoError
-from .protocol import MAX_TTL
+from .protocol import MAX_TTL, b64d, b64e
 
 OFFER_TTL = 900               # an offer not accepted in 15 min expires
 ACK_EVERY = 4
@@ -56,6 +57,36 @@ def unique_path(folder: str, name: str) -> str:
     return path
 
 
+def _journal_path(part: str) -> str:
+    return part + ".json"
+
+
+def _write_journal(path: str, data: dict) -> None:
+    """Atomic, private: the .part journal is local state, never relayed."""
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(data, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _hex_digest(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 class RelayTransfer:
     def __init__(self, tid: str, peer, name: str, size: int, sha: str, key: bytes, outgoing: bool):
         self.id, self.peer, self.name, self.size, self.sha, self.key = tid, peer, name, size, sha, key
@@ -63,6 +94,7 @@ class RelayTransfer:
         self.state = "offered"        # offered -> active -> done | failed
         self.path = ""                # source (outgoing) or final destination (incoming)
         self.part = ""
+        self.journal = ""             # local .part journal, kept only while resumable
         self.chan = None
         self.ttl = 0
         self.expires = time.time() + OFFER_TTL
@@ -93,18 +125,76 @@ class RelayFiles:
         self.client.emit("transfer", id=tr.short, name=tr.name, nick=tr.peer.nick, done=tr.done,
                          total=tr.size, outgoing=tr.outgoing, state=tr.state)
 
-    def _fail(self, tr: RelayTransfer, why: str, tell_server: bool = True) -> None:
+    def _journal_key(self) -> bytes:
+        # Bound to the private identity key: the file key does not sit in
+        # clear next to the partial file, and copying just those files to
+        # another machine does not hand over the key.
+        return crypto.hkdf(crypto.ed_seed(self.client.identity.key), b"crptochat-relayfile-journal")
+
+    def _save_journal(self, tr: RelayTransfer) -> None:
+        if not tr.part:
+            return
+        aad = tr.id.encode() + b"|" + tr.sha.encode()
+        data = {"id": tr.id, "name": tr.name, "size": tr.size, "sha": tr.sha, "peer": tr.peer.key,
+                "key": b64e(crypto.seal(self._journal_key(), tr.key, aad)),
+                "index": tr.index, "written": tr.done, "hash": tr.hasher.hexdigest()}
+        tr.journal = _journal_path(tr.part)
+        try:
+            _write_journal(tr.journal, data)
+        except OSError:
+            tr.journal = ""      # resuming is best effort: the transfer still works
+
+    def _resume_state(self, tr: RelayTransfer, path: str) -> dict | None:
+        """Validate a .part against the offer before trusting any of it."""
+        try:
+            with open(_journal_path(path + ".part")) as fh:
+                data = json.load(fh)
+            if (data.get("id") != tr.id or data.get("name") != tr.name or data.get("size") != tr.size
+                    or data.get("sha") != tr.sha or data.get("peer") != tr.peer.key):
+                return None
+            index, written = int(data["index"]), int(data["written"])
+            if index < 0 or written < 0 or written > tr.size or (index == 0) != (written == 0):
+                return None
+            if not index * FILE_CHUNK >= written > (index - 1) * FILE_CHUNK:
+                return None
+            key = crypto.unseal(self._journal_key(), b64d(data["key"]),
+                                tr.id.encode() + b"|" + tr.sha.encode())
+            if key != tr.key or os.path.getsize(path + ".part") != written:
+                return None
+            digest = hashlib.sha256()
+            with open(path + ".part", "rb") as fh:
+                for block in iter(lambda: fh.read(1024 * 1024), b""):
+                    digest.update(block)
+            if digest.hexdigest() != data.get("hash"):
+                return None
+            return {"index": index, "written": written}
+        except (OSError, ValueError, TypeError, KeyError, CryptoError):
+            return None
+
+    def _clear_journal(self, tr: RelayTransfer) -> None:
+        path = tr.journal or (_journal_path(tr.part) if tr.part else "")
+        tr.journal = ""
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _fail(self, tr: RelayTransfer, why: str, tell_server: bool = True, discard_part: bool = False) -> None:
         if tr.state in ("done", "failed"):
             return
         tr.state = "failed"
         if tr.fh:
             tr.fh.close()
             tr.fh = None
-        if tr.part:
+        if tr.part and (tr.outgoing or discard_part or not tr.index):
+            # An incoming file with a validated prefix stays on disk so the
+            # next offer can resume it; everything else is cleaned up.
             try:
                 os.remove(tr.part)
             except OSError:
                 pass
+            self._clear_journal(tr)
         tr.wake.set()
         if tell_server and self.client.online:
             try:
@@ -199,6 +289,8 @@ class RelayFiles:
         started = time.monotonic()
         try:
             with open(tr.path, "rb") as fh:
+                if tr.index:
+                    fh.seek(tr.index * FILE_CHUNK)
                 chunk = fh.read(FILE_CHUNK)
                 while tr.state == "active":
                     nxt = fh.read(FILE_CHUNK)
@@ -265,18 +357,32 @@ class RelayFiles:
         folder = os.path.expanduser(folder or self.client.files.download_dir)
         try:
             os.makedirs(folder, exist_ok=True)
-            tr.path = unique_path(folder, tr.name)
+            candidate = os.path.join(os.path.realpath(folder), tr.name)
+            resume = self._resume_state(tr, candidate) if not os.path.exists(candidate) else None
+            tr.path = candidate if resume else unique_path(folder, tr.name)
             tr.part = tr.path + ".part"
-            tr.fh = open(tr.part, "xb")
+            if resume:
+                tr.index, tr.done = resume["index"], resume["written"]
+                tr.hasher = hashlib.sha256()
+                with open(tr.part, "rb") as fh:
+                    for block in iter(lambda: fh.read(1024 * 1024), b""):
+                        tr.hasher.update(block)
+                tr.fh = open(tr.part, "ab")
+                self._note(tr, f"retomando '{tr.name}' do bloco {tr.index} "
+                               f"({_human(tr.done)} já conferidos localmente)")
+            else:
+                tr.fh = open(tr.part, "xb")
         except (OSError, ValueError) as exc:
             raise ChatError(f"não foi possível usar {folder}: {exc}") from None
         tr.state = "active"
+        self._save_journal(tr)
         try:
-            await self.client.request({"t": "file_accept", "tid": tr.id})
+            await self.client.request({"t": "file_accept", "tid": tr.id, "resume": tr.index})
         except ChatError as exc:
             self._fail(tr, str(exc), tell_server=False)
             raise
-        self._note(tr, f"recebendo '{tr.name}' em {tr.path} pelo servidor (cifrado ponta a ponta)…")
+        if not resume:
+            self._note(tr, f"recebendo '{tr.name}' em {tr.path} pelo servidor (cifrado ponta a ponta)…")
         return tr
 
     async def reject(self, short: str | None) -> None:
@@ -296,9 +402,20 @@ class RelayFiles:
 
     def on_go(self, msg: dict) -> None:
         tr = self.transfers.get(msg.get("tid"))
-        if tr and tr.outgoing and tr.state == "offered":
+        if not tr or not tr.outgoing or tr.state != "offered":
+            return
+        resume = msg.get("resume", 0)
+        last = (tr.size + FILE_CHUNK - 1) // FILE_CHUNK
+        if isinstance(resume, bool) or not isinstance(resume, int) or not 0 <= resume <= last:
+            resume = 0
+        if resume:
+            tr.index = resume
+            tr.done = min(resume * FILE_CHUNK, tr.size)
+            tr.acked = resume - 1
+            self._note(tr, f"{tr.peer.nick} retomou o envio no bloco {resume}")
+        else:
             self._note(tr, f"{tr.peer.nick} aceitou; enviando '{tr.name}' pelo servidor…")
-            self.client.spawn(self._stream(tr))
+        self.client.spawn(self._stream(tr))
 
     def on_ack(self, msg: dict) -> None:
         tr = self.transfers.get(msg.get("tid"))
@@ -314,7 +431,9 @@ class RelayFiles:
     def on_cancel(self, msg: dict) -> None:
         tr = self.transfers.get(msg.get("tid"))
         if tr:
-            self._fail(tr, str(msg.get("msg") or "cancelado")[:100], tell_server=False)
+            why = str(msg.get("msg") or "cancelado")[:100]
+            self._fail(tr, why, tell_server=False,
+                       discard_part="desconectou" in why or "recus" in why)
 
     def on_chunk(self, msg: dict) -> None:
         tr = self.transfers.get(msg.get("tid"))
@@ -342,6 +461,7 @@ class RelayFiles:
                 return
             os.replace(tr.part, tr.path)
             tr.part = ""
+            self._clear_journal(tr)
             tr.state = "done"
             self.client._send({"t": "file_ack", "tid": tr.id, "i": tr.index - 1, "ok": True})
             self._progress(tr)
@@ -352,6 +472,7 @@ class RelayFiles:
             self._note(tr, note, "ok")
             return
         if tr.index % ACK_EVERY == 0:
+            self._save_journal(tr)
             self.client._send({"t": "file_ack", "tid": tr.id, "i": tr.index - 1})
             if tr.index % 8 == 0:
                 self._progress(tr)

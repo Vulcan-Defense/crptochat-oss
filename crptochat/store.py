@@ -336,6 +336,20 @@ class Store:
             table.pop(nick.lower(), None)
         _write_private(path, data)
 
+    # --- opt-in local DM history -----------------------------------------
+    def dm_log(self, nick: str) -> bool:
+        data = _read(os.path.join(config_dir(), "dm_log.json"), {})
+        return nick.lower() in data.get(self.server_id, [])
+
+    def set_dm_log(self, nick: str, on: bool) -> None:
+        path = os.path.join(config_dir(), "dm_log.json")
+        data = _read(path, {})
+        current = [n for n in data.get(self.server_id, []) if n.lower() != nick.lower()]
+        if on:
+            current.append(nick.lower())
+        data[self.server_id] = current
+        _write_private(path, data)
+
     # --- friends ---------------------------------------------------------
     # Kept on this machine only: the server never stores who your friends are.
     def friends(self) -> list[str]:

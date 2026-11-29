@@ -45,7 +45,7 @@ def prepare() -> None:
 
 
 async def start(terminal, url: str, nick: str, passphrase: str, guest: bool = False,
-                sensitive: bool = False) -> str:
+                sensitive: bool = False, device_id: str = "", otp: str = "") -> str:
     """Runs the chat until it ends; returns why it ended (for the page).
 
     ``sensitive`` is the web page's optional 'modo sensível': keep fewer
@@ -86,11 +86,16 @@ async def start(terminal, url: str, nick: str, passphrase: str, guest: bool = Fa
         identity = Identity("anon", crypto.ed_generate())
     store = Store(f"{host}:{port}")
 
+    pending_otp = [otp]               # never replay a one-time code on reconnect
+
     def factory(on_event):
         # tls=False: the client opens no TLS of its own (the browser does, for wss://);
         # external_tls tells the interface the link is TLS all the same
-        return ChatClient(host, port, identity, store, on_event, tls=False, external_tls=tls, guest=guest,
-                          download_dir=os.path.join(HOME, "downloads"))
+        client = ChatClient(host, port, identity, store, on_event, tls=False, external_tls=tls, guest=guest,
+                            download_dir=os.path.join(HOME, "downloads"), device_id=device_id,
+                            otp=pending_otp[0])
+        pending_otp[0] = ""
+        return client
 
     app = ChatApp(factory)
     hide = None
