@@ -190,7 +190,7 @@ class ChatClient:
     def __init__(self, host: str, port: int, identity: Identity, store: Store, on_event,
                  tls: bool = True, pin: str | None = None, reg_token: str | None = None,
                  p2p_port: int = 0, p2p_host: str | None = None, download_dir: str | None = None,
-                 guest: bool = False, external_tls: bool = False):
+                 guest: bool = False, external_tls: bool = False, require_pin: bool = False):
         self.host, self.port = host, port
         self.identity = identity
         self.store = store
@@ -200,6 +200,7 @@ class ChatClient:
         # against public CAs, no pinning): only shown to the person, nothing else changes
         self.external_tls = external_tls
         self.pin = pin
+        self.require_pin = require_pin          # refuse a server without a published TLS pin
         self.reg_token = reg_token
         self.guest = guest
         self.caps = list(CLIENT_CAPS) + (["pq"] if crypto.HAS_MLKEM else [])   # what we tell peers we speak
@@ -322,6 +323,11 @@ class ChatClient:
                 der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
                 fp = hashlib.sha256(der).hexdigest()
                 pinned = self.pin or self.store.server_pin()
+                if pinned is None and self.require_pin and not self.external_tls:
+                    raise FatalError(
+                        f"este cliente exige o pin do servidor (--require-pin). A certificada recebida foi {fp}; "
+                        "confirme-a com o operador e use --pin <fingerprint>, ou remova --require-pin para "
+                        "aceitar o primeiro contato por TOFU.", "pin")
                 if pinned is None:
                     self.store.pin_server(fp)
                     self.sys(f"certificado do servidor fixado na primeira conexão (TOFU, sem --pin): {fp}. "

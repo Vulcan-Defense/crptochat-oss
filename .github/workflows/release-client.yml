@@ -156,6 +156,8 @@ jobs:
           python web/fetch_vendor.py
           cd web && npm ci --no-audit --no-fund --ignore-scripts
           cd ..
+          cd web && npm audit --package-lock-only --audit-level=moderate
+          cd ..
           python web/build.py
           tar -czf crptochat-web-dist.tar.gz -C web dist
           ls -la crptochat-web-dist.tar.gz web/dist | head

@@ -5,16 +5,21 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       # ffmpeg: real Opus encoder and voice masking. pass + gnupg: real vault tests.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg pass gnupg
       - run: pip install -e ".[dev]"
       - run: pytest -q
       - run: python3 packaging/stamp_site.py
+      - run: python3 packaging/stamp_site.py --check
       - run: python -m crptochat.selftest
       # the version never goes back: against the base of a PR, and against the previous
       # commit of a push (catches e.g. a conflict resolved to the lower of two bumps)

@@ -46,9 +46,10 @@ class PreKeyStore:
         self._key = crypto.hkdf(crypto.ed_seed(identity.key),
                                 b"crptochat-prekeys-v1|" + server_id.encode() + b"|" + identity.nick.lower().encode())
         self.data = self._load()
+        self.reset = self.data.pop("_reset", False)
 
     def _fresh(self) -> dict:
-        return {"spk": None, "old": [], "opks": {}, "next": 1, "seen": {}}
+        return {"spk": None, "old": [], "opks": {}, "next": 1, "seen": {}, "tries": {}}
 
     def _load(self) -> dict:
         try:
@@ -57,11 +58,14 @@ class PreKeyStore:
             data = json.loads(crypto.unseal(self._key, blob, b"crptochat-prekeys-v1"))
             if not isinstance(data, dict) or "opks" not in data:
                 raise ValueError
+            data.setdefault("tries", {})
             return data
         except (OSError, ValueError, crypto.CryptoError):
             # missing or unreadable (another identity with the same nick, for
             # instance): start over; mail sealed to the old keys cannot be opened
-            return self._fresh()
+            fresh = self._fresh()
+            fresh["_reset"] = True
+            return fresh
 
     def save(self) -> None:
         blob = crypto.seal(self._key, json.dumps(self.data).encode(), b"crptochat-prekeys-v1")
@@ -182,6 +186,10 @@ class Mailbox:
         try:
             if self.store is None:
                 self.store = PreKeyStore(self.client.identity, self.client.store.server_id)
+            if self.store.reset:
+                self.store.reset = False
+                self.client.sys("suas prekeys foram reiniciadas (arquivo ausente ou corrompido): recados "
+                                "deixados antes disso não podem mais ser abertos", "warn")
             await self._publish()
             await self._receive()
         finally:
@@ -278,20 +286,34 @@ class Mailbox:
             secrets: dict[tuple, bytes] = {}
             used: set[int] = set()
             done = []
+            tries = store.data.setdefault("tries", {})
             for item in items:
                 try:
                     mail_id = int(item["id"])
                 except (KeyError, TypeError, ValueError):
                     continue
-                done.append(mail_id)
+                # A failed decrypt must not consume the one-time key: the
+                # envelope stays on the server and is tried again next sync.
+                before = set(used)
                 try:
                     await self._open(item, secrets, used)
                 except (crypto.CryptoError, ProtocolError, MailboxError, KeyError, TypeError, ValueError) as exc:
-                    c.sys(f"uma mensagem deixada enquanto você estava offline não pôde ser aberta ({exc})", "warn")
-            # one-time keys are used once: forget them before telling the server
+                    used.clear()
+                    used.update(before)
+                    tries[str(mail_id)] = int(tries.get(str(mail_id), 0)) + 1
+                    if tries[str(mail_id)] >= 3:
+                        done.append(mail_id)      # poison envelope: stop replaying it forever
+                        tries.pop(str(mail_id), None)
+                    c.sys(f"uma mensagem deixada enquanto você estava offline não pôde ser aberta ({exc})"
+                          + ("; descartada após 3 tentativas" if mail_id in done else "; tentaremos de novo"), "warn")
+                else:
+                    done.append(mail_id)
+                    tries.pop(str(mail_id), None)
+            # one-time keys are used once: forget only those opened successfully
             store.forget_onetime(used)
             store.save()
-            await c.request({"t": "mail_ack", "ids": done})
+            if done:
+                await c.request({"t": "mail_ack", "ids": done})
             if not reply.get("more"):
                 break
         if self.store and len(self.store.data["opks"]) < OPK_LOW:

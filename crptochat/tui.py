@@ -1230,9 +1230,11 @@ class ChatApp(App):
         nick = name[1:] if name.startswith("@") else ""
         if not valid_nick(nick) or is_guest_nick(nick) or self.client.store.is_verified(nick):
             return
-        text = (f"⚠ {nick} ainda não foi conferido. A chave veio do servidor: até vocês compararem o número "
-                f"de segurança por outro canal (/whois {nick}, depois /verify {nick}), o servidor poderia "
-                f"estar no meio desta conversa.")
+        key = self.client.store.pinned(nick)
+        fp = crypto.fingerprint(key) if key else "indisponível"
+        text = (f"⚠ {nick} ainda não foi conferido (impressão da chave: {fp}). A chave veio do servidor: "
+                f"até vocês compararem o número de segurança por outro canal (/whois {nick}, depois "
+                f"/verify {nick}), o servidor poderia estar no meio desta conversa.")
         color = level_color("warn")
         # part of the conversation, not news: no unread count, no alert
         line = Text.assemble(self.stamp(), ("◈ " if self.narrow else "        ◈ ", color), (clean(text), color))

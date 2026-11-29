@@ -39,6 +39,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--init", type=Path, default=ROOT / "crptochat" / "__init__.py")
     ap.add_argument("--version", help="versão (padrão: crptochat.__version__)")
     ap.add_argument("--pin", help="fingerprint TLS (SHA-256 hex) para __PIN__")
+    ap.add_argument("--check", action="store_true",
+                    help="não altera arquivos: falha se faltar versão atual (ou pin, quando informado)")
     ap.add_argument("paths", nargs="*", type=Path,
                     default=[ROOT / "site" / "downloads" / "index.html"])
     args = ap.parse_args(argv)
@@ -48,6 +50,17 @@ def main(argv: list[str] | None = None) -> int:
         if not path.is_file():
             print(f"::error::arquivo ausente: {path}", file=sys.stderr)
             return 1
+        if args.check:
+            text = path.read_text(encoding="utf-8")
+            missing = []
+            if "__VERSION__" in text or f"v{version}" not in text:
+                missing.append("versão")
+            if args.pin and "__PIN__" in text:
+                missing.append("pin")
+            if missing:
+                print(f"::error::{path} com {', '.join(missing)} desatualizado", file=sys.stderr)
+                return 1
+            continue
         if stamp_file(path, version=version, pin=args.pin):
             changed += 1
             extra = f", pin" if args.pin else ""

@@ -49,6 +49,10 @@ def gz(data):
 
 stdlib_zip, stdlib_rest = out.getvalue(), gz(rest.getvalue())
 
+def az(p):
+    # zip entries always use "/", even when the build ran on Windows
+    return p.replace(os.sep, "/")
+
 # 2. site-packages and the app: pure packages whole, compiled ones only their bytecode
 site = sysconfig.get_paths()["purelib"]
 compiled_tops = set()
@@ -90,12 +94,12 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as main_zip, \\
                         n_site += 1
                         if only_pyc:     # the .py is installed by loadPackage: bytecode in __pycache__
                             tag = sys.implementation.cache_tag
-                            add(dst, os.path.join(os.path.dirname(arc), "__pycache__", f"{name[:-3]}.{tag}.pyc"), code)
+                            add(dst, az(os.path.join(os.path.dirname(arc), "__pycache__", f"{name[:-3]}.{tag}.pyc")), code)
                         else:            # sourceless module: the .pyc where the .py would be
-                            add(dst, arc[:-3] + ".pyc", code)
+                            add(dst, az(arc[:-3] + ".pyc"), code)
                         continue
                 if not only_pyc:
-                    add(dst, arc, data)
+                    add(dst, az(arc), data)
 site_zip, later_zip = gz(out.getvalue()), gz(later.getvalue())
 (stdlib_zip, site_zip, later_zip, stdlib_rest, n_std, n_core, n_site, sorted(compiled_tops))
 `;

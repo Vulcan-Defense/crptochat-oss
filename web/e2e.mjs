@@ -12,8 +12,9 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const HERE = path.dirname(new URL(import.meta.url).pathname);
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(HERE, "dist");
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "crptochat-e2e-"));
 const PY = process.env.PYTHON || "python3";

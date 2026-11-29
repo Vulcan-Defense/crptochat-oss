@@ -4,13 +4,15 @@
 //   node web/smoke.mjs
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 
 // everything of the build is under dist/b/<build id>/
-const root = path.join(path.dirname(new URL(import.meta.url).pathname), "dist");
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "dist");
 const builds = fs.readdirSync(path.join(root, "b"));
 if (builds.length !== 1) throw new Error(`esperava um build em dist/b/, achei ${builds.length}`);
-const dist = path.join(root, "b", builds[0]) + "/";
+const buildDir = path.join(root, "b", builds[0]);
+const dist = buildDir.replace(/\\/g, "/") + "/";
 const page = fs.readFileSync(path.join(root, "index.html"), "utf8");
 for (const ref of ["main.js", "style.css"]) {
   if (!page.includes(`b/${builds[0]}/${ref}`)) throw new Error(`index.html não aponta para b/${builds[0]}/${ref}`);
@@ -20,7 +22,7 @@ const client = fs.readFileSync(path.join(dist, "main.js"), "utf8");
 for (const ref of ['import("./vendor/xterm/xterm.mjs")', 'vendor/xterm/xterm.css']) {
   if (!client.includes(ref)) throw new Error(`main.js não carrega ${ref} sob demanda`);
 }
-const { loadPyodide } = await import(dist + "vendor/pyodide/pyodide.mjs");
+const { loadPyodide } = await import(pathToFileURL(path.join(buildDir, "vendor/pyodide/pyodide.mjs")).href);
 const gz = (name) => new Uint8Array(zlib.gunzipSync(fs.readFileSync(dist + "py/" + name)));
 const py = await loadPyodide({ indexURL: dist + "vendor/pyodide/", stdLibURL: dist + "py/python_stdlib.zip",
                                stdout: () => {}, stderr: () => {} });
