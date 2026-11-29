@@ -140,6 +140,9 @@ def main(argv=None) -> None:
                     help="nunca aceita um servidor sem pin publicado (sem --pin e sem fixação anterior)")
     ap.add_argument("--reset-pin", action="store_true", help="esquece o certificado fixado deste servidor")
     ap.add_argument("--reg-token", help="token de registro, se o servidor exigir")
+    ap.add_argument("--device", metavar="ID", help="id do dispositivo registrado neste nick (login opcional)")
+    ap.add_argument("--otp", metavar="CÓDIGO",
+                    help="código 2FA (6 dígitos) ou de recuperação (8) no login; usado uma única vez")
     ap.add_argument("--p2p-port", type=int, default=0, help="porta TCP fixa para transferências P2P (padrão: aleatória)")
     ap.add_argument("--p2p-host", help="endereço anunciado para P2P (ex.: IP da VPN)")
     ap.add_argument("--downloads", help="pasta dos arquivos recebidos (padrão: ~/Downloads/crptochat)")
@@ -348,10 +351,16 @@ def main(argv=None) -> None:
     from .client import ChatClient
     from .tui import ChatApp
 
+    device_id = args.device or str(prefs.get("devices", {}).get(identity.nick.lower()) or "")
+    pending_otp = [args.otp or ""]
+
     def factory(on_event):
-        return ChatClient(host, port, identity, store, on_event, tls=not args.no_tls, pin=args.pin,
-                          require_pin=args.require_pin, reg_token=args.reg_token, p2p_port=args.p2p_port,
-                          p2p_host=args.p2p_host, download_dir=args.downloads, guest=anon)
+        client = ChatClient(host, port, identity, store, on_event, tls=not args.no_tls, pin=args.pin,
+                            require_pin=args.require_pin, reg_token=args.reg_token, p2p_port=args.p2p_port,
+                            p2p_host=args.p2p_host, download_dir=args.downloads, guest=anon,
+                            device_id=device_id, otp=pending_otp[0])
+        pending_otp[0] = ""              # a reconnect must never replay a one-time code
+        return client
 
     fatal = ChatApp(factory, autojoin=args.join).run()
     if fatal:

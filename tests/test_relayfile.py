@@ -293,6 +293,52 @@ def test_a_receiver_that_acks_without_reading_cannot_grow_the_server_queue(home)
     run(main())
 
 
+def test_a_partial_file_is_resumed_from_the_validated_prefix(home):
+    async def main():
+        async with Harness(home) as h:
+            h.server.limits.set("file_kbps", 1 << 20)
+            h.server.limits.set("file_burst_kb", 1 << 20)
+            alice, bob = await h.client("alice"), await h.client("bob")
+            src, data = make_file(home, "retomavel.bin", 300_000)
+            dest = home / "dl"
+            await alice.relay.offer("bob", str(src))
+            await until(lambda: offers(bob))
+            first = next(iter(alice.relay.transfers.values()))
+            tid = first.id
+            original = bob.relay.on_chunk
+            seen = []
+
+            def stop_early(msg):
+                if len(seen) < 2:
+                    seen.append(msg["i"])
+                    original(msg)
+            bob.relay.on_chunk = stop_early
+            incoming = await bob.relay.accept(offers(bob)[0]["id"], str(dest))
+            await until(lambda: len(seen) == 2)
+            bob.relay._save_journal(incoming)
+            bob.relay.on_chunk = original
+            bob.relay._fail(incoming, "rede caiu no bloco 2", tell_server=False)
+            alice.relay._fail(first, "rede caiu no bloco 2", tell_server=False)
+
+            # The same encrypted offer is presented again after the reconnect.
+            bob.relay.transfers.clear()
+            offer = {"k": "fo2", "id": tid, "name": first.name, "size": first.size,
+                     "sha": first.sha, "key": b64e(first.key)}
+            bob.relay.handle(bob.peers["alice"], offer)
+            await bob.request({"t": "file_cancel", "tid": tid, "msg": "reconectando"})
+            await alice.request({"t": "file_open", "tid": tid, "to": "bob", "size": first.size})
+            first.state, first.done, first.index, first.acked = "offered", 0, 0, -1
+            incoming = await bob.relay.accept(offer["id"], str(dest))
+            await until(lambda: incoming.state == "done", timeout=15)
+            await until(lambda: first.state == "done", timeout=15)
+            assert seen == [0, 1]
+            assert (dest / "retomavel.bin").read_bytes() == data
+            assert not list(dest.glob("*.part"))
+            assert not list(dest.glob("*.json"))
+            assert h.server.counters["files"] == 1
+    run(main())
+
+
 def test_the_byte_limit_closes_a_session_that_never_reads(home):
     async def main():
         async with Harness(home) as h:

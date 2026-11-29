@@ -36,6 +36,12 @@
     <label>senha da chave <input id="pass" name="password" type="password" autocomplete="current-password"></label>
     <label id="pass2-row" hidden>repita a senha <input id="pass2" name="password2" type="password" autocomplete="new-password"></label>
     <p id="keyinfo" class="hint"></p>
+    <label>dispositivo registrado (opcional) <input id="device" name="device" spellcheck="false"
+                  autocomplete="off" maxlength="32" placeholder="ex.: notebook-de-casa"></label>
+    <label>código 2FA (opcional) <input id="otp" name="otp" inputmode="numeric" autocomplete="one-time-code"
+                  maxlength="8" placeholder="6 dígitos do app ou 8 de recuperação"></label>
+    <p class="hint">Deixe vazio se a conta não usa dispositivos nem 2FA. O código é usado uma vez no login;
+      nem um nem outro mudam a chave do nickname nem a fingerprint que seus amigos conferiram.</p>
     <label class="row"><input id="anon" type="checkbox"> entrar anônimo (nada é registrado)</label>
     <label class="row"><input id="sensitive" type="checkbox"> modo sensível (menos texto na memória da página)</label>
     <p id="sensitive-why" class="hint">Desligado por padrão. Para aparecer na tela, a mensagem precisa estar na

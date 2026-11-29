@@ -270,6 +270,13 @@ def dh_message(nick: str, dh: bytes) -> bytes:
     return b"crptochat-dh-v1|" + nick.lower().encode() + b"|" + dh
 
 
+def device_message(nick: str, device_id: str, ik: bytes) -> bytes:
+    """Authorization for a registered device. The nickname key signs it; the
+    device key itself is the same identity key, so peers keep their TOFU pin."""
+    return (b"crptochat-device-v1|" + nick.lower().encode() + b"|" +
+            device_id.lower().encode() + b"|" + ik)
+
+
 # ------------------------------------------------------------------- AEAD
 
 PAD_BUCKET_MAX = 4096

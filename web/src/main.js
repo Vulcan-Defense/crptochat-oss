@@ -85,6 +85,7 @@ $("invite-copy").addEventListener("click", async () => {
   out.textContent = (copied ? "convite copiado: " : "copie o convite: ") + link;
 });
 $("nick").value = remember("crpto.nick") || "";
+$("device").value = remember("crpto.device") || "";   // id do dispositivo: seguro lembrar
 $("sensitive").checked = remember("crpto.sensitive") === "1";
 
 async function syncfs(py, populate) {
@@ -268,7 +269,7 @@ let creating = false;
 
 function refreshMode() {
   const anon = $("anon").checked, nick = $("nick").value.trim();
-  $("nick").disabled = $("pass").disabled = anon;
+  $("nick").disabled = $("pass").disabled = $("device").disabled = $("otp").disabled = anon;
   const has = !anon && keys && nickOk(nick) && call("has_key", nick);
   creating = !anon && !!keys && nickOk(nick) && !has;
   // what password managers read: a new key asks for a new password (they offer to generate one)
@@ -440,7 +441,8 @@ $("form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const py = await ready;
   const url = $("url").value.trim(), nick = $("nick").value.trim(), pass = $("pass").value,
-        anon = $("anon").checked, sensitive = $("sensitive").checked;
+        anon = $("anon").checked, sensitive = $("sensitive").checked,
+        device = $("device").value.trim().toLowerCase(), otp = $("otp").value.trim();
   remember("crpto.sensitive", sensitive ? "1" : "0");
   const info = $("keyinfo"), isNew = creating;
   if (!anon) {
@@ -472,13 +474,13 @@ $("form").addEventListener("submit", async (ev) => {
     await syncfs(py, false);
     refreshMode();                       // the key exists now: clears old warnings, enables export
     if (brandNew) {                      // no chat before the backup is offered
-      afterBackup = () => launch(py, url, nick, pass, anon, sensitive);
+      afterBackup = () => launch(py, url, nick, pass, anon, sensitive, device, otp);
       status("");
       openExport(nick, opened.fingerprint, true);
       return;
     }
   }
-  launch(py, url, nick, pass, anon, sensitive);
+  launch(py, url, nick, pass, anon, sensitive, device, otp);
 });
 
 // Opens and closes a WebSocket to the server before the chat starts, so a wrong
@@ -495,10 +497,11 @@ function probeWs(url, ms = 10000) {
   });
 }
 
-async function launch(py, url, nick, pass, anon, sensitive) {
+async function launch(py, url, nick, pass, anon, sensitive, device = "", otp = "") {
   const wire = py.pyimport("crptoweb.wire");
   try { wire.check_url(url); } catch (err) { status(pyMessage(err), true); $("go").disabled = false; return; }
   if (!anon) remember("crpto.nick", nick);
+  if (device) remember("crpto.device", device);   // o código 2FA nunca é lembrado
   $("go").disabled = true; status("conectando ao servidor…");
   if (!(await probeWs(url))) {
     status(wire.connect_failure(url, location.origin), true); $("go").disabled = false; return;
@@ -546,7 +549,7 @@ async function launch(py, url, nick, pass, anon, sensitive) {
   // The terminal handle stays local: window.crptoTerm exposed decrypted lines
   // in the xterm buffer/DOM to any script running in this page.
   try {
-    const why = await start(terminalBridge(term), url, nick, pass, anon, sensitive);
+    const why = await start(terminalBridge(term), url, nick, pass, anon, sensitive, device, otp);
     term.reset(); term.write("\r\n  " + why + "\r\n  recarregue a página para entrar de novo.\r\n");
   } catch (err) {
     term.write("\r\n\x1b[31m  " + String(err).split("\n").slice(-2).join(" ") + "\x1b[0m\r\n  recarregue a página para tentar de novo.\r\n");

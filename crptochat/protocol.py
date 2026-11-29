@@ -22,6 +22,8 @@ GUEST_PREFIX = "anon-"       # reserved for anonymous (unregistered) sessions
 
 NICK_RE = re.compile(r"^[A-Za-z0-9_\-]{3,20}$")
 CHAN_RE = re.compile(r"^#[a-z0-9_\-]{1,32}$")
+DEVICE_RE = re.compile(r"^[a-z0-9_\-]{3,32}$")   # id opaco, escolhido pelo usuário
+OTP_RE = re.compile(r"^\d{6,8}$")                # TOTP de 6 ou código de recuperação de 8
 
 
 class ProtocolError(Exception):
@@ -64,6 +66,10 @@ def valid_nick(nick) -> bool:
 
 def valid_chan(chan) -> bool:
     return isinstance(chan, str) and bool(CHAN_RE.match(chan))
+
+
+def valid_device(device_id) -> bool:
+    return isinstance(device_id, str) and bool(DEVICE_RE.match(device_id))
 
 
 MAX_TTL = 30 * 86400            # longest disappearing-message timer: 30 days
