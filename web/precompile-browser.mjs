@@ -19,7 +19,7 @@ const MIME = { ".mjs": "text/javascript", ".js": "text/javascript", ".wasm": "ap
 
 const page = `<!doctype html><meta charset="utf-8"><body><script type="module">
 import { loadPyodide } from "./vendor/pyodide/pyodide.mjs";
-import { COMPILE_PY } from "./precompile-core.mjs";
+import { COMPILE_PY, unwrap } from "./precompile-core.mjs";
 const b64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 32768) s += String.fromCharCode(...u8.subarray(i, i + 32768)); return btoa(s); };
 try {
   const py = await loadPyodide({ indexURL: "./vendor/pyodide/", fullStdLib: false, stdout: () => {}, stderr: (l) => console.error(l) });
@@ -36,8 +36,7 @@ import crptoweb.boot, crptochat.tui, crptoweb.keys
 crptoweb.boot.prepare()
 \`);
   py.globals.set("COMPILED_PACKAGES", py.toPy(manifest.pyodide_packages));
-  const result = py.runPython(COMPILE_PY);
-  const [stdlibZip, siteZip, laterZip, stdlibRest, nStd, nCore, nSite, tops] = result.toJs();
+  const { stdlibZip, siteZip, laterZip, stdlibRest, nStd, nCore, nSite, tops } = unwrap(py.runPython(COMPILE_PY));
   window.__done = { stdlibZip: b64(stdlibZip), siteZip: b64(siteZip), laterZip: b64(laterZip),
                     stdlibRest: b64(stdlibRest), nStd, nCore, nSite, tops };
 } catch (err) { window.__done = { error: String(err && err.message || err) }; }
