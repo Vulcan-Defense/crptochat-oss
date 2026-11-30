@@ -830,10 +830,7 @@ Segurança da atualização:
   (Ed25519) e confere a assinatura com a chave pública embutida no binário
   **antes** de acreditar em qualquer coisa do manifesto. Sem assinatura, ou
   assinada por outra chave, nada acontece, venha de onde vier. Um binário sem
-  chave embutida não se atualiza sozinho e nem acredita num manifesto sem
-  assinatura (não mostra "versão nova" a partir dele). Só a instalação pelo
-  código-fonte mostra esse aviso sem assinatura; `CRPTOCHAT_REQUIRE_SIGNED_METADATA=1`
-  faz ela recusar também.
+  chave embutida não se atualiza sozinho.
 - **Só para a frente.** A versão tem de ser maior **e** o build mais recente
   que o do binário em uso, e os dois estão dentro do manifesto assinado. Uma
   release antiga, mesmo com assinatura válida, não serve para fazer alguém

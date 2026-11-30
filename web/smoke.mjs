@@ -17,7 +17,7 @@ for (const ref of ["main.js", "style.css"]) {
 }
 // xterm is loaded after the login, so it is no longer a link in index.html.
 const client = fs.readFileSync(path.join(dist, "main.js"), "utf8");
-for (const ref of ['import("./vendor/xterm/xterm.mjs")', 'vendor/xterm/xterm.css']) {
+for (const ref of ['import("./vendor/xterm/xterm.mjs"', 'import("./vendor/xterm/addon-fit.mjs"', 'vendor/xterm/xterm.css']) {
   if (!client.includes(ref)) throw new Error(`main.js não carrega ${ref} sob demanda`);
 }
 const { loadPyodide } = await import(dist + "vendor/pyodide/pyodide.mjs");

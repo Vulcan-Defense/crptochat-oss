@@ -214,6 +214,33 @@ try {
         (await p.textContent("#url-help")).includes(`--ws-origin ${origin}`));
   await ctx.close();
 
+  // 2f. the terminal (xterm.js, loaded only at "entrar") fails to load once: the
+  // form says so and gives the button back, and the second click really fetches
+  // it again and connects (the browser keeps a failed module under its URL).
+  // No service worker here, so every request reaches the route below.
+  ctx = await browser.newContext({ serviceWorkers: "block" });
+  p = await ctx.newPage();
+  p.on("pageerror", (e) => check("sem erro na página", false, e.message));
+  const xtermLoads = [];
+  await p.route((u) => u.pathname.endsWith("/vendor/xterm/xterm.mjs"), (route) => {
+    xtermLoads.push(route.request().url());
+    return xtermLoads.length === 1 ? route.abort("failed") : route.continue();
+  });
+  await p.goto(origin + "/");
+  await p.waitForSelector("#go:not([disabled])", { timeout: 120000 });
+  await p.fill("#url", `ws://localhost:${wsPort}`); await p.fill("#nick", "e2e_retry"); await p.check("#anon");
+  await p.click("#go");
+  await p.waitForFunction(() => document.querySelector("#status").classList.contains("err"), null, { timeout: 60000 });
+  const loadErr = await p.textContent("#status");
+  check("terminal que não carregou: erro no formulário e botão de volta",
+        /falha ao carregar o terminal/.test(loadErr) && await p.isVisible("#login") && await p.isEnabled("#go"), loadErr);
+  await p.click("#go");
+  const retried = await until(p, /conectado a .* como anon-/, 60);
+  const retryOk = !!retried && xtermLoads.length === 2;
+  check("segundo clique busca o terminal de novo e conecta", retryOk,
+        retryOk ? "" : `${xtermLoads.length} pedido(s) do xterm.mjs; status: ${await p.textContent("#status")}`);
+  await ctx.close();
+
   // 3. a browser without DecompressionStream (Safari < 16.4): a plain message, no crash
   ctx = await browser.newContext();
   await ctx.addInitScript(() => { delete window.DecompressionStream; });

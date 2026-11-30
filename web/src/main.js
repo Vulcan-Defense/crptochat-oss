@@ -8,14 +8,20 @@ import { loadPyodide } from "./vendor/pyodide/pyodide.mjs";
 // never get past while Python is still starting. loadTerminal() fetches it in
 // launch(), together with the rest that the chat needs.
 let terminalModule = null;
+let terminalRetries = 0;
 const loadTerminal = () => {
   if (!terminalModule) {
     // Do not cache a failed load: a transient network error must not make
-    // "entrar" permanently unusable until the whole page is reloaded.
+    // "entrar" permanently unusable until the whole page is reloaded. Forgetting
+    // the promise is not enough: the browser keeps the failed module in the
+    // page's module map under its URL, and a new import() of the same URL fails
+    // again without a request. So each new attempt asks for another URL
+    // (?retry=N), which the service worker passes to the network untouched.
+    const retry = terminalRetries ? `?retry=${terminalRetries}` : "";
     terminalModule = Promise.all([
-      import("./vendor/xterm/xterm.mjs"), import("./vendor/xterm/addon-fit.mjs"),
+      import("./vendor/xterm/xterm.mjs" + retry), import("./vendor/xterm/addon-fit.mjs" + retry),
     ]).then(([xterm, fit]) => ({ Terminal: xterm.Terminal, FitAddon: fit.FitAddon }))
-      .catch((err) => { terminalModule = null; throw err; });
+      .catch((err) => { terminalModule = null; terminalRetries++; throw err; });
   }
   return terminalModule;
 };
