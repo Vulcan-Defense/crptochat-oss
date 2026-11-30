@@ -133,7 +133,11 @@ def test_compiled_binary_refuses_unsigned_metadata(installed, monkeypatch):
     with pytest.raises(update.UpdateError, match="não autenticados"):
         update.verify(manifest, None)
     monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.delenv("CRPTOCHAT_REQUIRE_SIGNED_METADATA", raising=False)
     update.verify(manifest, None)                       # source install: informational only
+    monkeypatch.setenv("CRPTOCHAT_REQUIRE_SIGNED_METADATA", "1")
+    with pytest.raises(update.UpdateError, match="não autenticados"):
+        update.verify(manifest, None)                   # ...unless the person asks for signatures
 
 
 def test_signed_build_requires_a_valid_signature(tmp_path, installed, monkeypatch):
