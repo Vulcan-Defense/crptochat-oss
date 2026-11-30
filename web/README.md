@@ -192,6 +192,21 @@ crptochat-server --no-tls --ws-port 7778 --ws-origin http://localhost:8123
 python3 -m http.server 8123 --bind 127.0.0.1 --directory web/dist
 ```
 
+**Build local no Windows.** Lá o wheel de `cryptography` aborta quando o
+Pyodide roda no Node, e o `build.py` para na pré-compilação. Com
+`WEB_PRECOMPILE_BROWSER=1` a mesma pré-compilação (`precompile-core.mjs`) roda
+no Chromium do Playwright (`precompile-browser.mjs`), onde o wheel carrega:
+
+```sh
+(cd web && npm ci && npx playwright install chromium)   # o Chromium do Playwright
+set WEB_PRECOMPILE_BROWSER=1                             # PowerShell: $env:WEB_PRECOMPILE_BROWSER = "1"
+python web/build.py
+```
+
+Serve só para testar localmente. O CI e a release não usam essa opção, e o
+resultado não é byte a byte igual ao do Node (o `py/site.zip.gz` muda, e com
+ele o id do build), então não publique um `dist/` gerado assim.
+
 Para iterar sem esperar pela pré-compilação (muda `.py`, roda de novo), use o
 build de desenvolvimento:
 
